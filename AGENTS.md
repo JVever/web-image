@@ -36,6 +36,8 @@ node ./bin/web-image.js
 
 ```bash
 node ./bin/web-image.js gen --provider chatgpt --prompt "..." --out ./outputs --json
+node ./bin/web-image.js batch --provider flow --input ./jobs.json --json
+node ./bin/web-image.js rate-limit status --all-providers --json
 ```
 
 If the user is logged out, the command will:
@@ -56,7 +58,10 @@ node ./bin/web-image.js login --provider chatgpt   # or gemini
 - Prefer the repo-local command over a global command.
 - Use `doctor --json` (or `doctor --all-providers --json`) before assuming the environment is ready.
 - On a new machine, assume login must be done again, separately for each provider.
-- Each provider keeps its login state in its own profile under `~/.web-image/profiles/<provider>/`.
+- Each provider keeps its login state in its own profile under `~/.web-image/profiles/<provider>/` and rate-limit ledger under `~/.web-image/rate-limit/<provider>/`.
+- Prefer `batch` over N separate `gen` calls on the same provider so Chrome launches once per batch.
+- Exit code `42` (`LOCAL_RATE_LIMITED`) means proactive local throttling reserved a future slot (`retryAfterSeconds`, `reservationId`, optional `resumeFromIndex`) — schedule resume automatically. Exit code `43` (`PROVIDER_RISK_BLOCKED`) means real anti-bot/rate-limit text appeared and the circuit breaker is `OPEN` — stop and escalate to the user, never auto-bypass.
+- `flow` enforces headed mode by default (`--headless` fails with `HEADLESS_BLOCKED` unless `--allow-headless` is passed explicitly).
 - Do not describe Linux or Windows as fully supported; they are best-effort only.
 
 ## Migration Awareness

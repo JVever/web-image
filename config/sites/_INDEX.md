@@ -4,7 +4,7 @@
 
 ## 职责
 
-每个 JSON 是一个 site provider 的运行时配置：URL、selector 候选列表、超时、provider-specific 旋钮（如 ChatGPT 的 `promptTemplate`）。
+每个 JSON 是一个 site provider 的运行时配置：URL、selector 候选列表、超时、局部限流策略（`rateLimit`）、增量风控检测关键词（`riskPatterns`）、provider-specific 旋钮（如 ChatGPT 的 `promptTemplates`）。
 
 ## 文件清单
 

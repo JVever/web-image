@@ -25,7 +25,36 @@ export function resolveProviderName(argvOptions = {}) {
   return resolveDefaultProviderName(process.env.WEB_IMAGE_PROVIDER);
 }
 
-export async function loadRuntimeConfig(argvOptions = {}) {
+const VALID_ON_LIMIT_MODES = new Set(["auto", "wait", "fail-fast"]);
+
+export function resolveOnLimitMode(rawMode) {
+  const mode = String(rawMode || "auto").trim().toLowerCase();
+  if (!VALID_ON_LIMIT_MODES.has(mode)) {
+    throw new CliError(
+      "INVALID_OPTION",
+      `Invalid --on-limit mode "${rawMode}". Expected one of: auto, wait, fail-fast.`,
+      { exitCode: 1 },
+    );
+  }
+  return mode;
+}
+
+export function resolveMaxWaitMs(rawValue, fallbackMs = 1800000) {
+  if (rawValue === undefined || rawValue === null || rawValue === "") {
+    return fallbackMs;
+  }
+  const num = Number(rawValue);
+  if (!Number.isFinite(num) || num < 0) {
+    throw new CliError(
+      "INVALID_OPTION",
+      `Invalid --max-wait-ms "${rawValue}". Expected a non-negative number of milliseconds.`,
+      { exitCode: 1 },
+    );
+  }
+  return num;
+}
+
+export async function loadRuntimeConfig(argvOptions = {}, internalOptions = {}) {
   const providerName = resolveProviderName(argvOptions);
   const provider = getProvider(providerName);
 
@@ -34,30 +63,35 @@ export async function loadRuntimeConfig(argvOptions = {}) {
     process.env.WEB_IMAGE_RUNTIME_DIR ||
     path.join(os.homedir(), ".web-image");
 
-  const explicitChromePath =
-    argvOptions.chromePath ||
-    process.env.WEB_IMAGE_CHROME_PATH ||
-    "";
+  let chromePath = "";
+  let chromePathSource = "skipped";
+  if (!internalOptions.skipBrowserCheck) {
+    const explicitChromePath =
+      argvOptions.chromePath ||
+      process.env.WEB_IMAGE_CHROME_PATH ||
+      "";
 
-  const chromeResolution = resolveBrowserExecutablePath({ explicitPath: explicitChromePath });
-  const chromePath = chromeResolution.path;
+    const chromeResolution = resolveBrowserExecutablePath({ explicitPath: explicitChromePath });
+    chromePath = chromeResolution.path;
+    chromePathSource = chromeResolution.source;
 
-  if (!chromePath || !fs.existsSync(chromePath)) {
-    throw new CliError(
-      "CHROME_NOT_FOUND",
-      explicitChromePath
-        ? `Browser executable not found for --chrome-path ${explicitChromePath}`
-        : "Could not find a supported Chromium-based browser automatically.",
-      {
-        exitCode: 2,
-        details: {
-          searchedPaths: chromeResolution.searchedPaths,
-          hint: explicitChromePath
-            ? "Pass a valid absolute browser path or a browser command available on PATH."
-            : "Install Google Chrome / Chromium / Microsoft Edge / Brave, or pass --chrome-path.",
+    if (!chromePath || !fs.existsSync(chromePath)) {
+      throw new CliError(
+        "CHROME_NOT_FOUND",
+        explicitChromePath
+          ? `Browser executable not found for --chrome-path ${explicitChromePath}`
+          : "Could not find a supported Chromium-based browser automatically.",
+        {
+          exitCode: 2,
+          details: {
+            searchedPaths: chromeResolution.searchedPaths,
+            hint: explicitChromePath
+              ? "Pass a valid absolute browser path or a browser command available on PATH."
+              : "Install Google Chrome / Chromium / Microsoft Edge / Brave, or pass --chrome-path.",
+          },
         },
-      },
-    );
+      );
+    }
   }
 
   const profileDir =
@@ -89,12 +123,18 @@ export async function loadRuntimeConfig(argvOptions = {}) {
   const legacyRuntimeRoot = path.join(os.homedir(), ".gemini-web-image");
   const legacyRuntimeExists = fs.existsSync(legacyRuntimeRoot);
 
+  const onLimit = resolveOnLimitMode(argvOptions.onLimit || process.env.WEB_IMAGE_ON_LIMIT || "auto");
+  const maxWaitMs = resolveMaxWaitMs(argvOptions.maxWaitMs ?? process.env.WEB_IMAGE_MAX_WAIT_MS, 1800000);
+  const allowHeadless = Boolean(argvOptions.allowHeadless || process.env.WEB_IMAGE_ALLOW_HEADLESS === "1");
+  const disableRateLimit = Boolean(argvOptions.noRateLimit || process.env.WEB_IMAGE_DISABLE_RATE_LIMIT === "1");
+  const reservationId = argvOptions.reservationId ? String(argvOptions.reservationId).trim() || null : null;
+
   return {
     projectRoot,
     providerName,
     provider,
     chromePath,
-    chromePathSource: chromeResolution.source,
+    chromePathSource,
     runtimeRoot,
     profileDir,
     artifactsDir,
@@ -108,5 +148,10 @@ export async function loadRuntimeConfig(argvOptions = {}) {
     headless,
     cdpUrl: argvOptions.cdpUrl || process.env.WEB_IMAGE_CDP_URL || null,
     legacyRuntimeRoot: legacyRuntimeExists ? legacyRuntimeRoot : null,
+    onLimit,
+    maxWaitMs,
+    allowHeadless,
+    disableRateLimit,
+    reservationId,
   };
 }

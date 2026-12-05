@@ -48,12 +48,41 @@ node "$HOME/Code/18-My_Skills/05-gemini-web-image/bin/web-image.js" doctor --pro
 
 `login` opens the browser, polls until login is detected, and exits. No terminal Enter required.
 
-## Generation
+## Generation & Batch Reuse
 
 ```bash
 node "$HOME/Code/18-My_Skills/05-gemini-web-image/bin/web-image.js" gen --prompt "..." --out /absolute/output/dir --json
 node "$HOME/Code/18-My_Skills/05-gemini-web-image/bin/web-image.js" gen --provider gemini --prompt "..." --out /abs/dir --json
 node "$HOME/Code/18-My_Skills/05-gemini-web-image/bin/web-image.js" gen --provider flow --project "Onboarding Hero Assets" --model nano-banana-pro --aspect-ratio 3:4 --count 4 --resolution 4k --prompt "..." --out /abs/dir --json
+node "$HOME/Code/18-My_Skills/05-gemini-web-image/bin/web-image.js" batch --provider flow --input /abs/jobs.json --json
+```
+
+### Batch Input Manifest (`--input <jobs.json>`)
+
+Use `batch` whenever running 2+ prompts on the same provider so Chrome is launched once and reused across jobs:
+
+```json
+{
+  "provider": "flow",
+  "project": "Nextake Onboarding Candidates",
+  "aspectRatio": "1:1",
+  "count": 4,
+  "resolution": "1k",
+  "out": "/abs/base-out",
+  "jobs": [
+    { "id": "r5-1", "prompt": "...", "out": "/abs/out/r5-1" },
+    { "id": "r5-2", "prompt": "...", "ref": "/abs/ref.jpg", "out": "/abs/out/r5-2" }
+  ]
+}
+```
+
+### Rate-Limit Control & Inspection
+
+```bash
+node "$HOME/Code/18-My_Skills/05-gemini-web-image/bin/web-image.js" rate-limit status --all-providers --json
+node "$HOME/Code/18-My_Skills/05-gemini-web-image/bin/web-image.js" rate-limit reset --provider flow --json
+node "$HOME/Code/18-My_Skills/05-gemini-web-image/bin/web-image.js" gen --provider flow --prompt "..." --on-limit wait --max-wait-ms 1800000 --json
+node "$HOME/Code/18-My_Skills/05-gemini-web-image/bin/web-image.js" gen --provider flow --prompt "..." --reservation-id res_abc123 --json
 ```
 
 Additional flags supported by `--provider flow`:
@@ -122,6 +151,44 @@ Typical `gen --json` result:
 ```
 
 `captureMethod` is `page-download` for Gemini's full-size export path, `page-fetch` for ChatGPT's in-page fetch path, `flow-s0-fetch` for Google Flow 1K original fetch, and `flow-2k-upscale-download` / `flow-4k-upscale-download` for Google Flow 2K/4K upscaled exports.
+
+## Rate-Limit & Circuit-Breaker Error Contracts
+
+### `LOCAL_RATE_LIMITED` (exit code `42`)
+
+Returned when waiting for the next safe window exceeds the inline cap (`180s` by default):
+
+```json
+{
+  "success": false,
+  "error": {
+    "code": "LOCAL_RATE_LIMITED",
+    "details": {
+      "provider": "flow",
+      "reason": "window_30m",
+      "waitMs": 360000,
+      "retryAfterSeconds": 360,
+      "nextAllowedAt": "2026-12-05T15:20:00.000Z",
+      "reservationId": "res_8f3a2c10",
+      "resumeFromIndex": 2,
+      "completedCount": 2,
+      "totalJobs": 4
+    }
+  }
+}
+```
+
+Resume cleanly once `retryAfterSeconds` elapses:
+- With native scheduler: schedule wakeup in `retryAfterSeconds + 5` seconds and run `gen ... --reservation-id res_8f3a2c10` (or `batch --input /abs/jobs.json --start-index 2 --reservation-id res_8f3a2c10`).
+- Without scheduler: pass `--on-limit wait --max-wait-ms 1800000`.
+
+### `PROVIDER_RISK_BLOCKED` (exit code `43`)
+
+Returned immediately when incremental page polling detects a new risk/anti-bot banner (without deleting or falsely triggering on historical tiles), or when `circuitBreaker.state === "OPEN"`. Stop immediately and notify the user with `error.details.screenshot`. Only after user verification:
+
+```bash
+node "$HOME/Code/18-My_Skills/05-gemini-web-image/bin/web-image.js" rate-limit reset --provider flow --json
+```
 
 ## Common Failure Patterns
 

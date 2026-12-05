@@ -5,9 +5,11 @@
 import fs from "node:fs";
 import path from "node:path";
 import { fileURLToPath } from "node:url";
+import { runBatch } from "./commands/batch.js";
 import { runDoctor } from "./commands/doctor.js";
 import { runGenerate } from "./commands/generate.js";
 import { runLogin } from "./commands/login.js";
+import { runRateLimit } from "./commands/rate-limit.js";
 import { normalizeError } from "./lib/errors.js";
 import { printHuman, printJson } from "./lib/output.js";
 import { listProviders, DEFAULT_PROVIDER, resolveDefaultProviderName } from "./lib/sites/registry.js";
@@ -36,6 +38,8 @@ function printHelp() {
     "Commands:",
     "  login --provider <name>            Open <provider> in a dedicated Chrome profile and persist login",
     "  gen [--provider <name>] --prompt \"...\"   Generate image(s) via the chosen provider",
+    "  batch [--provider <name>] --input <jobs.json>   Run multiple prompts reusing one Chrome session",
+    "  rate-limit <status|reset> [--provider <name>]   Inspect or reset local throttling & risk circuit breaker",
     "  doctor [--provider <name>] [--all-providers] [--json]   Check Chrome / profile / login state",
     "  status                              Alias of doctor",
     "",
@@ -54,6 +58,14 @@ function printHelp() {
     "  --count, -n <1-4>                  [flow] Number of outputs per generation (default: 4)",
     "  --resolution, -r <1k|2k|4k>        [flow] Output resolution (default: 1k; 2k/4k triggers Flow upscale download)",
     "  --ref <path>                       [flow] Local reference image path (repeatable)",
+    "  --input, -i <path>                 [batch] JSON file listing batch generation jobs",
+    "  --start-index <n>                  [batch] Resume batch from 0-based job index",
+    "  --on-limit <auto|wait|fail-fast>   Rate-limit behavior (default: auto; inline <=3m, reserve slot >3m)",
+    "  --max-wait-ms <ms>                 Max wait when --on-limit wait is used (default: 1800000)",
+    "  --reservation-id <id>              Redeem a previously reserved rate-limit queue slot",
+    "  --allow-headless                   Explicitly allow --headless on providers requiring headed mode",
+    "  --no-rate-limit                    Disable local rate-limit throttling (exec lock still applies)",
+    "  --clear-history                    [rate-limit reset] Clear recent run/reservation ledger history",
     "  --cdp-url <url>                    Attach to an existing Chrome CDP endpoint instead of dedicated profile",
     "  --json                             Print JSON to stdout",
     "  --headless                         Run browser in headless mode",
@@ -149,6 +161,36 @@ function parseArgs(argv) {
         options.refs.push(next);
         index += 1;
         break;
+      case "--input":
+      case "-i":
+        options.input = next;
+        index += 1;
+        break;
+      case "--start-index":
+        options.startIndex = next;
+        index += 1;
+        break;
+      case "--on-limit":
+        options.onLimit = next;
+        index += 1;
+        break;
+      case "--max-wait-ms":
+        options.maxWaitMs = next;
+        index += 1;
+        break;
+      case "--reservation-id":
+        options.reservationId = next;
+        index += 1;
+        break;
+      case "--allow-headless":
+        options.allowHeadless = true;
+        break;
+      case "--no-rate-limit":
+        options.noRateLimit = true;
+        break;
+      case "--clear-history":
+        options.clearHistory = true;
+        break;
       case "--cdp-url":
         options.cdpUrl = next;
         index += 1;
@@ -208,9 +250,37 @@ function parseArgs(argv) {
   return options;
 }
 
+function formatRateLimitLine(item) {
+  const w = item.windowStats || {};
+  const breaker = item.circuitBreaker?.state || "CLOSED";
+  const availability = item.allowedNow
+    ? "ready"
+    : `wait ${item.retryAfterSeconds ?? "?"}s (${item.reason || "throttled"})`;
+  return `  ${item.provider.padEnd(10)} breaker=${breaker}  10m=${w.last10m?.used ?? 0}/${w.last10m?.max ?? "?"}  30m=${w.last30m?.used ?? 0}/${w.last30m?.max ?? "?"}  60m=${w.last60m?.used ?? 0}/${w.last60m?.max ?? "?"}  ${availability}`;
+}
+
 function printSuccess(result, json) {
   if (json) {
     printJson(result);
+    return;
+  }
+
+  if (result?.command === "batch" && Array.isArray(result.jobs)) {
+    const lines = [`[${result.provider}] Batch generation completed (${result.completedCount}/${result.totalJobs} job(s)).`];
+    for (const job of result.jobs) {
+      lines.push(`- Job #${job.index} (${job.id}): ${job.images?.length || 0} image(s)`);
+      for (const image of job.images || []) {
+        lines.push(`    ${image.path}`);
+      }
+    }
+    printHuman(lines);
+    return;
+  }
+
+  if (result?.command === "rate-limit") {
+    const header = result.subcommand === "reset" ? "Rate-limit state reset:" : "Rate-limit status:";
+    const items = Array.isArray(result.providers) ? result.providers : [result];
+    printHuman([header, ...items.map(formatRateLimitLine)]);
     return;
   }
 
@@ -251,6 +321,12 @@ function printFailure(error, json) {
   }
 
   const lines = [`[${error.code}] ${error.message}`];
+  if (error.details?.retryAfterSeconds != null) {
+    lines.push(`Retry after: ${error.details.retryAfterSeconds}s (reservationId=${error.details.reservationId || "none"})`);
+  }
+  if (error.details?.resumeFromIndex != null) {
+    lines.push(`Resume batch from index: ${error.details.resumeFromIndex}`);
+  }
   if (error.details?.hint) {
     lines.push(`Hint: ${error.details.hint}`);
   }
@@ -292,6 +368,12 @@ export async function main(argv = []) {
         break;
       case "gen":
         result = await runGenerate(options);
+        break;
+      case "batch":
+        result = await runBatch(options);
+        break;
+      case "rate-limit":
+        result = await runRateLimit(options);
         break;
       case "doctor":
       case "status":

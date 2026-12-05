@@ -50,5 +50,26 @@
     "img[alt*=\"Generated\" i]",
     "img[alt*=\"Create\" i]"
   ],
-  "minimumImageSize": 200
+  "minimumImageSize": 200,
+  "rateLimit": {
+    "minGapMs": 60000,
+    "jitterMs": 15000,
+    "window10mMax": 4,
+    "window30mMax": 8,
+    "window60mMax": 14,
+    "burstCount": 5,
+    "burstBreakMinMs": 180000,
+    "burstBreakMaxMs": 240000,
+    "maxInlineWaitMs": 180000,
+    "upscaleWeightMultiplier": 1,
+    "requireHeaded": false
+  },
+  "riskPatterns": [
+    "unusual activity",
+    "verify you are human",
+    "too many requests",
+    "reached your limit",
+    "请稍后再试",
+    "异常活动"
+  ]
 }

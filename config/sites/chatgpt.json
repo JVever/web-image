@@ -67,6 +67,28 @@
   ],
   "minimumImageSize": 256,
   "requiredStablePolls": 3,
+  "rateLimit": {
+    "minGapMs": 90000,
+    "jitterMs": 20000,
+    "window10mMax": 3,
+    "window30mMax": 6,
+    "window60mMax": 10,
+    "burstCount": 3,
+    "burstBreakMinMs": 240000,
+    "burstBreakMaxMs": 300000,
+    "maxInlineWaitMs": 180000,
+    "upscaleWeightMultiplier": 1,
+    "requireHeaded": false
+  },
+  "riskPatterns": [
+    "too many requests",
+    "you've reached your limit",
+    "rate limit",
+    "unusual activity",
+    "verify you are human",
+    "please try again later",
+    "请求过多"
+  ],
   "_doc": {
     "selectors_status": "first-pass best-guess. Verify against live chatgpt.com DOM in V1.1.",
     "promptTemplates_purpose": "ChatGPT often replies with text only unless the prompt explicitly asks for an image. The CLI picks one template at random per generation to avoid repetitive phrasing patterns that anti-bot heuristics could flag. Each template must be semantically equivalent (request a single image) but use a distinct verb/sentence shape. Add `\"promptTemplates\": [\"{prompt}\"]` to disable wrapping entirely. Legacy single-string `promptTemplate` field is still honored as a fallback when `promptTemplates` is missing.",

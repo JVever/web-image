@@ -11,6 +11,8 @@ import {
 } from "../files.js";
 import {
   captureFailureScreenshot,
+  countRiskPatternMatches,
+  detectNewRiskBlock,
   findOptionalVisible,
   findRequiredVisible,
   isLocatorVisible,
@@ -193,15 +195,16 @@ async function detectStreamingState(page, siteProfile) {
 
 async function submitPrompt(page, siteProfile, prompt) {
   const beforeImages = await snapshotAssistantImages(page, siteProfile);
+  const beforeRisk = await countRiskPatternMatches(page, siteProfile);
   const template = pickPromptTemplate(siteProfile);
   const fullPrompt = applyPromptTemplate(template, prompt);
   await setPrompt(page, siteProfile, fullPrompt);
   await triggerGeneration(page, siteProfile);
-  return { beforeImages };
+  return { beforeImages, beforeRisk };
 }
 
 async function waitForResults(page, siteProfile, ctx) {
-  const { beforeImages, timeoutMs, pollIntervalMs } = ctx;
+  const { beforeImages, beforeRisk = { count: 0, matches: [] }, timeoutMs, pollIntervalMs } = ctx;
   const before = new Set(beforeImages.map((item) => item.src));
   const deadline = Date.now() + timeoutMs;
   let lastSignature = "";
@@ -210,6 +213,9 @@ async function waitForResults(page, siteProfile, ctx) {
 
   while (Date.now() < deadline) {
     await dismissOptionalUi(page, siteProfile);
+    const currentRisk = await countRiskPatternMatches(page, siteProfile);
+    detectNewRiskBlock(beforeRisk, currentRisk, NAME);
+
     const current = await snapshotAssistantImages(page, siteProfile);
     const newImages = current.filter((item) => !before.has(item.src));
 

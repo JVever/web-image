@@ -1,82 +1,105 @@
-// @input:    CLI options (prompt, out, provider, ...)
-// @output:   { success, provider, prompt, generatedAt, outputDir, images: [...] }
-// @rule:     本文件应保持 provider-agnostic；具体抓图/下载逻辑在 lib/sites/<provider>.js。
-// @rule:     未登录时不立即报错；headed 模式下交给 login-flow polling 等用户在浏览器里完成登录。
+// @input:    CLI options (prompt, out, provider, rate-limit overrides, ...)
+// @output:   { success, provider, prompt, generatedAt, outputDir, images: [...], rateLimit }
+// @rule:     本文件应保持 provider-agnostic；限流排队先于浏览器启动，具体抓图/下载逻辑在 lib/sites/<provider>.js。
 
 import path from "node:path";
-import { loadRuntimeConfig } from "../lib/config.js";
 import { launchBrowser } from "../lib/browser.js";
+import { loadRuntimeConfig } from "../lib/config.js";
 import { CliError } from "../lib/errors.js";
-import { waitForUserLogin } from "../lib/login-flow.js";
+import {
+  classifyFailureOutcome,
+  ensureBrowserLoggedIn,
+  executeGenerationCycle,
+  pickGenOptions,
+} from "../lib/generation-runner.js";
+import {
+  acquireGenerationSlot,
+  computeRequestWeight,
+  enforceHeadlessGuard,
+  resolveRateLimitPolicy,
+} from "../lib/rate-limit.js";
 
-export async function runGenerate(options = {}) {
+export async function runGenerate(options = {}, deps = {}) {
   const prompt = options.prompt?.trim();
   if (!prompt) {
     throw new CliError("PROMPT_REQUIRED", "A prompt is required for `gen`.", { exitCode: 1 });
   }
 
-  const config = await loadRuntimeConfig(options);
+  const config = await (deps.loadRuntimeConfig || loadRuntimeConfig)(options);
   const { provider } = config;
   const outputDir = path.resolve(options.out || "outputs");
-
-  const genOptions = {
-    project: options.project,
-    projectUrl: options.projectUrl,
-    model: options.model,
-    aspectRatio: options.aspectRatio,
-    count: options.count,
-    resolution: options.resolution,
-    refs: options.refs,
-  };
+  const genOptions = pickGenOptions(options);
 
   if (typeof provider.validateOptions === "function") {
     provider.validateOptions(genOptions, config.siteProfile);
   }
 
+  const policy = resolveRateLimitPolicy(config.siteProfile);
   const headless = options.headless ?? config.headless;
-  const { context, page } = await launchBrowser(config, { headless });
+  enforceHeadlessGuard({
+    headless,
+    allowHeadless: config.allowHeadless,
+    policy,
+    providerName: config.providerName,
+  });
+
+  const weight = computeRequestWeight(genOptions, policy);
+  const slot = await (deps.acquireGenerationSlot || acquireGenerationSlot)({
+    runtimeRoot: config.runtimeRoot,
+    providerName: config.providerName,
+    siteProfile: config.siteProfile,
+    weight,
+    onLimit: config.onLimit,
+    maxWaitMs: config.maxWaitMs,
+    reservationId: config.reservationId,
+    disableRateLimit: config.disableRateLimit,
+    holdExecLock: true,
+    onWaitLog: deps.onWaitLog,
+    sleep: deps.sleep,
+    nowFn: deps.nowFn,
+    rng: deps.rng,
+  });
+
+  let context = null;
+  let page = null;
+  let submitted = false;
+  let slotReleased = false;
+
+  const releaseSlot = async (payload) => {
+    if (slot && !slotReleased) {
+      slotReleased = true;
+      await slot.release(payload);
+    }
+  };
 
   try {
+    const launched = await (deps.launchBrowser || launchBrowser)(config, { headless });
+    context = launched.context;
+    page = launched.page;
+
     await provider.gotoImagePage(page, config.siteProfile);
-    let loggedIn = await provider.detectLoginState(page, config.siteProfile);
-
-    if (!loggedIn) {
-      if (headless) {
-        throw new CliError(
-          "LOGIN_REQUIRED",
-          `${provider.displayName} login is required and headless mode cannot prompt for it. Run \`node ./bin/web-image.js login --provider ${provider.name}\` once, then retry.`,
-          { exitCode: 2 },
-        );
-      }
-      await waitForUserLogin(provider, page, config.siteProfile, {
-        timeoutMs: Number(options.loginTimeoutMs) || 300000,
-      });
-      loggedIn = true;
-    }
-
-    const prepareMeta = (await provider.prepareForGeneration(page, config.siteProfile, genOptions)) || {};
-    const submitResult = await provider.submitPrompt(page, config.siteProfile, prompt, genOptions);
-
-    const newImages = await provider.waitForResults(page, config.siteProfile, {
-      ...submitResult,
-      timeoutMs: config.timeoutMs,
-      pollIntervalMs: config.pollIntervalMs,
-      ...genOptions,
+    await ensureBrowserLoggedIn({
+      provider,
+      page,
+      siteProfile: config.siteProfile,
+      headless,
+      loginTimeoutMs: options.loginTimeoutMs,
+      waitForUserLoginFn: deps.waitForUserLogin,
     });
 
-    const images = await provider.persistImages(
+    const { prepareMeta, images } = await executeGenerationCycle({
+      provider,
       page,
-      config.siteProfile,
-      {
-        downloadDirs: [config.downloadsDir, config.userDownloadsDir],
-        downloadsDir: config.downloadsDir,
-        ...prepareMeta,
-        ...genOptions,
-      },
+      config,
       prompt,
-      newImages,
+      genOptions,
       outputDir,
-    );
+      onSubmitted: () => {
+        submitted = true;
+      },
+    });
+
+    await releaseSlot({ outcome: "success" });
 
     const result = {
       success: true,
@@ -85,6 +108,11 @@ export async function runGenerate(options = {}) {
       generatedAt: new Date().toISOString(),
       outputDir,
       images,
+      rateLimit: {
+        waitedMs: slot.waitedMs || 0,
+        reservationId: slot.reservationId || null,
+        weight,
+      },
     };
 
     if (Object.keys(prepareMeta).length > 0) {
@@ -93,12 +121,22 @@ export async function runGenerate(options = {}) {
 
     return result;
   } catch (error) {
-    const screenshot = await provider.captureFailureScreenshot(page, config.screenshotsDir);
+    const screenshot = page
+      ? await provider.captureFailureScreenshot(page, config.screenshotsDir).catch(() => null)
+      : null;
     if (error instanceof CliError && screenshot) {
       error.details = { ...(error.details || {}), screenshot };
     }
+    await releaseSlot({
+      outcome: classifyFailureOutcome(error, submitted),
+      riskReason: error?.message || String(error),
+      screenshot,
+    });
     throw error;
   } finally {
-    await context.close();
+    await releaseSlot({ outcome: "failed_before_submit" }).catch(() => {});
+    if (context) {
+      await context.close().catch(() => {});
+    }
   }
 }

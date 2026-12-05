@@ -4,6 +4,7 @@
 
 import { loadRuntimeConfig } from "../lib/config.js";
 import { launchBrowser } from "../lib/browser.js";
+import { getRateLimitStatus } from "../lib/rate-limit.js";
 import { listProviders } from "../lib/sites/registry.js";
 
 export function buildDoctorGuidance(loggedIn, providerName) {
@@ -68,10 +69,22 @@ async function probeOneProvider(options, providerName) {
     result.canLaunchBrowser = true;
     await config.provider.gotoImagePage(page, config.siteProfile);
     result.loggedIn = await config.provider.detectLoginState(page, config.siteProfile);
-    result.readyForGeneration = result.loggedIn;
+    result.rateLimit = await getRateLimitStatus({
+      runtimeRoot: config.runtimeRoot,
+      providerName: config.providerName,
+      siteProfile: config.siteProfile,
+    });
+    const circuitOpen = result.rateLimit?.circuitBreaker?.state === "OPEN";
+    result.readyForGeneration = result.loggedIn && !circuitOpen;
     result.currentUrl = page.url();
     Object.assign(result, buildDoctorGuidance(result.loggedIn, config.providerName));
-    if (!result.loggedIn) {
+    if (circuitOpen) {
+      result.message = `Circuit breaker is OPEN for ${config.provider.displayName}: ${result.rateLimit.circuitBreaker.reason || "risk notice detected"}. Inspect manually, then run \`node ./bin/web-image.js rate-limit reset --provider ${config.providerName}\`.`;
+      result.nextSteps = [
+        `Inspect ${config.provider.displayName} in your browser, resolve any risk/verification notice, and run \`node ./bin/web-image.js rate-limit reset --provider ${config.providerName}\`.`,
+        ...(result.nextSteps || []),
+      ];
+    } else if (!result.loggedIn) {
       result.message = `Login not detected for ${config.provider.displayName}. Run \`${result.examples.login}\` first.`;
     }
     return result;

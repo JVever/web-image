@@ -9,6 +9,27 @@
   "generationTimeoutMs": 180000,
   "refUploadTimeoutMs": 45000,
   "minimumImageSize": 100,
+  "rateLimit": {
+    "minGapMs": 75000,
+    "jitterMs": 20000,
+    "window10mMax": 4,
+    "window30mMax": 8,
+    "window60mMax": 12,
+    "burstCount": 4,
+    "burstBreakMinMs": 180000,
+    "burstBreakMaxMs": 300000,
+    "maxInlineWaitMs": 180000,
+    "upscaleWeightMultiplier": 1.5,
+    "requireHeaded": true
+  },
+  "riskPatterns": [
+    "我们发现了一些异常活动",
+    "unusual activity",
+    "suspicious activity",
+    "verify you are human",
+    "too many requests",
+    "请稍后再试"
+  ],
   "signInSelectors": [
     "button:has-text(\"登录\")",
     "a:has-text(\"登录\")",

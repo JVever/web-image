@@ -5,6 +5,7 @@
 import fs from "node:fs/promises";
 import os from "node:os";
 import path from "node:path";
+import { CliError } from "../errors.js";
 
 export async function isLocatorVisible(locator) {
   try {
@@ -173,6 +174,79 @@ export async function snapshotPlaywrightArtifactFiles() {
     return [];
   }
   return files;
+}
+
+export async function countRiskPatternMatches(page, siteProfile) {
+  const patterns = Array.isArray(siteProfile?.riskPatterns)
+    ? siteProfile.riskPatterns.filter((item) => typeof item === "string" && item.trim().length > 0)
+    : [];
+  if (patterns.length === 0 || !page || typeof page.evaluate !== "function") {
+    return { count: 0, matches: [] };
+  }
+
+  const result = await page
+    .evaluate((riskPatterns) => {
+      const text = String(document.body?.innerText || "").toLowerCase();
+      if (!text) return { count: 0, matches: [] };
+      let count = 0;
+      const matches = [];
+      for (const pattern of riskPatterns) {
+        const needle = String(pattern || "").toLowerCase();
+        if (!needle) continue;
+        let occurrences = 0;
+        let idx = 0;
+        while (true) {
+          const found = text.indexOf(needle, idx);
+          if (found === -1) break;
+          occurrences += 1;
+          idx = found + needle.length;
+        }
+        if (occurrences > 0) {
+          count += occurrences;
+          matches.push({ pattern, occurrences });
+        }
+      }
+      return { count, matches };
+    }, patterns)
+    .catch(() => null);
+
+  if (!result || typeof result !== "object" || typeof result.count !== "number") {
+    return { count: 0, matches: [] };
+  }
+  return {
+    count: result.count,
+    matches: Array.isArray(result.matches) ? result.matches : [],
+  };
+}
+
+export function detectNewRiskBlock(beforeRisk = { count: 0, matches: [] }, currentRisk = { count: 0, matches: [] }, providerName = "provider") {
+  const beforeCount = Number(beforeRisk?.count) || 0;
+  const currentCount = Number(currentRisk?.count) || 0;
+  if (currentCount <= beforeCount) {
+    return null;
+  }
+
+  const beforeMap = new Map(
+    (Array.isArray(beforeRisk?.matches) ? beforeRisk.matches : []).map((m) => [m.pattern, Number(m.occurrences) || 0]),
+  );
+  const currentMatches = Array.isArray(currentRisk?.matches) ? currentRisk.matches : [];
+  const increased = currentMatches.find((m) => (Number(m.occurrences) || 0) > (beforeMap.get(m.pattern) || 0));
+  const matchedPattern = increased?.pattern || currentMatches[0]?.pattern || "risk notice";
+
+  throw new CliError(
+    "PROVIDER_RISK_BLOCKED",
+    `${providerName} displayed a risk/rate-limit notice: "${matchedPattern}"`,
+    {
+      exitCode: 43,
+      details: {
+        provider: providerName,
+        matchedPattern,
+        beforeCount,
+        currentCount,
+        hint: `Inspect ${providerName} manually in your browser, resolve any verification/cooldown, and then run \`node ./bin/web-image.js rate-limit reset --provider ${providerName}\`.`,
+      },
+    },
+  );
 }
 
 export async function captureFailureScreenshot(page, screenshotsDir) {

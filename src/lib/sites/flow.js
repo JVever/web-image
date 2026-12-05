@@ -14,6 +14,8 @@ import {
 } from "../files.js";
 import {
   captureFailureScreenshot,
+  countRiskPatternMatches,
+  detectNewRiskBlock,
   extensionFromFilename,
   findOptionalVisible,
   findRequiredVisible,
@@ -1229,8 +1231,9 @@ export async function submitPrompt(page, siteProfile, prompt, genOptions = {}) {
     await page.waitForTimeout(250);
   }
 
-  // Snapshot grid strictly AFTER reference image upload/attachment has completed and settled
+  // Snapshot grid & baseline risk-text count strictly AFTER reference upload/attachment settles
   const beforeImages = await snapshotFlowImages(page, siteProfile);
+  const beforeRisk = await countRiskPatternMatches(page, siteProfile);
   const excludedAssetIds = getPageUploadedRefAssetIds(page);
 
   const input = await findRequiredVisible(
@@ -1277,6 +1280,7 @@ export async function submitPrompt(page, siteProfile, prompt, genOptions = {}) {
 
   return {
     beforeImages,
+    beforeRisk,
     excludedAssetIds,
     expectedCount: resolved.count,
   };
@@ -1285,13 +1289,16 @@ export async function submitPrompt(page, siteProfile, prompt, genOptions = {}) {
 export async function waitForResults(
   page,
   siteProfile,
-  { beforeImages = [], excludedAssetIds = [], expectedCount = 4, timeoutMs = 180000, pollIntervalMs = 1500 } = {},
+  { beforeImages = [], beforeRisk = { count: 0, matches: [] }, excludedAssetIds = [], expectedCount = 4, timeoutMs = 180000, pollIntervalMs = 1500 } = {},
 ) {
   const allExcludedAssetIds = Array.from(new Set([...excludedAssetIds, ...getPageUploadedRefAssetIds(page)]));
   const deadline = Date.now() + (timeoutMs || siteProfile.generationTimeoutMs || 180000);
   let lastPartialSeenAt = 0;
 
   while (Date.now() < deadline) {
+    const currentRisk = await countRiskPatternMatches(page, siteProfile);
+    detectNewRiskBlock(beforeRisk, currentRisk, NAME);
+
     const current = await snapshotFlowImages(page, siteProfile);
     const newImages = filterNewFlowImages(current, beforeImages, allExcludedAssetIds, 100);
 
@@ -1546,6 +1553,26 @@ async function persistImages(page, siteProfile, ctx, prompt, imageRefs, outputDi
   return persisted;
 }
 
+async function prepareForNextBatchItem(page, siteProfile, prevMeta = {}, nextOptions = {}) {
+  const targetProjectUrl = nextOptions?.projectUrl || null;
+  const sameProjectName =
+    nextOptions?.project && prevMeta?.projectName && nextOptions.project.trim() === prevMeta.projectName.trim();
+  const sameUrl = targetProjectUrl && prevMeta?.projectUrl && prevMeta.projectUrl.startsWith(targetProjectUrl);
+  const reuseUrl = (sameUrl || (!targetProjectUrl && sameProjectName)) ? prevMeta?.projectUrl : null;
+
+  if (reuseUrl) {
+    // Reload project URL only when previous run attached reference chips that could remain in prompt box
+    if (Array.isArray(prevMeta?.uploadedRefAssetIds) && prevMeta.uploadedRefAssetIds.length > 0) {
+      await page.goto(reuseUrl, { waitUntil: "domcontentloaded" });
+      await page.waitForTimeout(800);
+    }
+    return { projectUrl: reuseUrl };
+  }
+
+  await gotoImagePage(page, siteProfile);
+  return {};
+}
+
 export const flowProvider = {
   name: NAME,
   displayName: DISPLAY_NAME,
@@ -1555,6 +1582,7 @@ export const flowProvider = {
   gotoImagePage,
   detectLoginState,
   prepareForGeneration,
+  prepareForNextBatchItem,
   submitPrompt,
   waitForResults,
   persistImages,

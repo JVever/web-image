@@ -107,7 +107,11 @@ Run:
 node "$HOME/Code/18-My_Skills/05-gemini-web-image/bin/web-image.js" gen --provider chatgpt --prompt "..." --out "<dir>" --json
 node "$HOME/Code/18-My_Skills/05-gemini-web-image/bin/web-image.js" gen --provider gemini  --prompt "..." --out "<dir>" --json
 node "$HOME/Code/18-My_Skills/05-gemini-web-image/bin/web-image.js" gen --provider flow --project "Onboarding Hero Assets" --model nano-banana-pro --aspect-ratio 3:4 --count 4 --resolution 4k --prompt "..." --out "<dir>" --json
+node "$HOME/Code/18-My_Skills/05-gemini-web-image/bin/web-image.js" batch --provider flow --input /abs/jobs.json --json
+node "$HOME/Code/18-My_Skills/05-gemini-web-image/bin/web-image.js" rate-limit status --all-providers --json
 ```
+
+**Prefer `batch --input <jobs.json>` whenever generating ≥2 prompts for the same provider.** `batch` keeps a single headed Chrome session open across all jobs in the manifest, eliminates repeated browser cold-starts, enforces pacing automatically, and emits an exact resume checkpoint if paused by a rate limit.
 
 Google Flow (`--provider flow`) options:
 
@@ -126,12 +130,38 @@ Generation rules:
 - return the saved image paths to the user
 - if the prompt already lives in a local file, read the file and pass the real prompt
 - if the user explicitly asks to generate, do not stop at analysis
+- do NOT pass `--headless` on `--provider flow` (headed mode is enforced by default to avoid anti-bot triggers; `--allow-headless` is only for explicit user overrides)
 
-### 4. Failure Recovery
+### 4. Built-in Rate Limiting & Autonomous Agent Resume
+
+Each provider tracks runs and staggered reservations in `~/.web-image/rate-limit/<provider>/ledger.json` with cross-process locking (`exec.lock` prevents concurrent Chrome profile collisions):
+
+| Provider | Min Gap (+ jitter) | 10m / 30m / 60m Cap | Burst Break | Notes |
+|---|---|---|---|---|
+| `flow` | `75s + 0..20s` | `4 / 8 / 12` | every `4` runs → `3–5 min` | `2k`/`4k` counts as `1.5×`; headed required |
+| `gemini` | `60s + 0..15s` | `4 / 8 / 14` | every `5` runs → `3–4 min` | `1×` per run |
+| `chatgpt` | `90s + 0..20s` | `3 / 6 / 10` | every `3` runs → `4–5 min` | `1×` per run |
+
+**How AI agents must handle wait / limit / block exit codes:**
+
+1. **Short waits (`≤ 180s`)**: Handled automatically inside `gen` / `batch` (`--on-limit auto`, default) before Chrome is launched — the command sleeps safely and succeeds normally.
+2. **Long local cooldowns (`error.code === "LOCAL_RATE_LIMITED"`, exit code `42`)**:
+   - No platform risk was triggered; the CLI preemptively paused and reserved your queue slot.
+   - Read `error.details.retryAfterSeconds`, `error.details.reservationId`, and (for `batch`) `error.details.resumeFromIndex` (plus `completedJobs` already saved to disk).
+   - **If your agent host has a one-shot timer tool (e.g. Antigravity `schedule`)**: schedule a wakeup for `retryAfterSeconds + 5` seconds whose prompt resumes the exact `gen` or `batch` command with `--reservation-id <reservationId>` (and `--start-index <resumeFromIndex>` for `batch`), then end your turn without polling. You will wake up automatically when the window clears and finish without user intervention.
+   - **If your host has no timer tool**: pass `--on-limit wait --max-wait-ms 1800000` so the CLI sleeps browser-free until the reserved slot opens.
+3. **Server-side risk / anti-bot notice (`error.code === "PROVIDER_RISK_BLOCKED"`, exit code `43`)**:
+   - The provider displayed a live risk/rate-limit notice during polling; the circuit breaker (`circuitBreaker.state = "OPEN"`) immediately blocks all queued/concurrent agents.
+   - **NEVER auto-retry or try to bypass.** Stop immediately, report `error.details.matchedPattern` and `error.details.screenshot` to the user, and only run `node "$HOME/Code/18-My_Skills/05-gemini-web-image/bin/web-image.js" rate-limit reset --provider <name>` after the user confirms the site works again.
+
+### 5. Failure Recovery
 
 If generation fails:
 
-- **profile lock**: close any old dedicated Chrome window for that provider, then rerun
+- **`LOCAL_RATE_LIMITED` (exit 42)**: intentional local throttling when cooldown exceeds 3 minutes — use `retryAfterSeconds`, `--reservation-id`, and (for `batch`) `--start-index` to schedule automatic resume (never sleep via shell `sleep` when a native timer exists)
+- **`PROVIDER_RISK_BLOCKED` (exit 43)**: provider UI showed a risk/anti-bot notice; circuit breaker is `OPEN` — stop and inform the user, do not auto-retry; reset only after user confirmation with `rate-limit reset --provider <name>`
+- **`HEADLESS_BLOCKED` (exit 1)**: `--headless` was passed on `flow` without `--allow-headless` — rerun in default headed mode
+- **profile lock**: `exec.lock` serializes callers automatically; if Chrome itself holds a stale lock from an aborted manual window, close that Chrome window and rerun
 - **`LOGIN_TIMEOUT`**: the user did not complete login within the wait window. Rerun the same command and ask the user to look at the popped-up Chrome window; bump `--login-timeout-ms` if they need more time
 - **generation timeout**: retry once with a longer `--timeout-ms`
 - **element not found / unexpected page-eval crash**: inspect `config/sites/<provider>.json` — selector drift is the common root cause. **Also suspect a `detectLoginState` false positive** (the page silently logged the user out and the skill kept trying to submit); rerun `gen` and watch the bringToFront window

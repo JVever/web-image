@@ -9,7 +9,7 @@
 ## 文件清单
 
 - `registry.js`：provider 注册表 + 默认 provider 解析（`DEFAULT_PROVIDER = "chatgpt"`）
-- `site-utils.js`：跨 provider 共享的纯工具（locator 等待、图像维度解析、目录文件快照、失败截图）
+- `site-utils.js`：跨 provider 共享的纯工具（locator 等待、图像维度解析、目录文件快照、增量风控文案检测、失败截图）
 - `gemini.js`：Gemini 站点适配（`gemini.google.com/image-gen`），保持 v0.x 全尺寸下载行为
 - `chatgpt.js`：ChatGPT 站点适配（`chatgpt.com`），首阶段 selector 是最佳猜测，待 V1.1 实测固化
 - `flow.js`：Google Flow 站点适配（`flow.google.com`），支持按项目名复用/新建、Nano Banana Pro/2.1/2 Lite、14 种比例、默认 4 张（可调 1–4）、参考图上传与 1K/2K/4K 下载
