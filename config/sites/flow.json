@@ -7,6 +7,7 @@
   "defaultResolution": "1k",
   "upscaleTimeoutMs": 120000,
   "generationTimeoutMs": 180000,
+  "refUploadTimeoutMs": 45000,
   "minimumImageSize": 100,
   "signInSelectors": [
     "button:has-text(\"登录\")",
@@ -96,6 +97,31 @@
     "button:has-text(\"Upload\")",
     "button[aria-label*=\"上传媒体\"]",
     "button[aria-label*=\"Upload media\" i]"
+  ],
+  "assetPickerListboxSelectors": [
+    "[role=\"listbox\"]"
+  ],
+  "assetPickerOptionSelectors": [
+    "[role=\"listbox\"] [role=\"option\"]",
+    "[role=\"listbox\"] button.asset-item"
+  ],
+  "assetConfirmButtonSelectors": [
+    "button.detail-add-to-prompt-btn",
+    "button:has-text(\"添加到提示\")",
+    "button:has-text(\"Add to prompt\")",
+    "button[aria-label*=\"添加到提示\"]",
+    "button[aria-label*=\"Add to prompt\" i]"
+  ],
+  "promptBoxSelectors": [
+    "flow-base-prompt-box",
+    ".base-prompt-box"
+  ],
+  "promptAttachmentImageSelectors": [
+    "flow-base-prompt-box img[src*=\"/asb/\"]",
+    ".base-prompt-box img[src*=\"/asb/\"]",
+    "img[alt=\"素材图片\"][src*=\"/asb/\"]",
+    "img[alt*=\"Ingredient\" i][src*=\"/asb/\"]",
+    "img[alt*=\"Asset\" i][src*=\"/asb/\"]"
   ],
   "promptInputSelectors": [
     "[role=\"textbox\"][aria-label*=\"您希望创作什么\"]",

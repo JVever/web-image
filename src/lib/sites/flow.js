@@ -26,6 +26,98 @@ import {
 const NAME = "flow";
 const DISPLAY_NAME = "Google Flow";
 const DEFAULT_URL = "https://flow.google.com/";
+const DEFAULT_REF_UPLOAD_TIMEOUT_MS = 45000;
+const uploadedRefAssetIdsByPage = new WeakMap();
+
+function setPageUploadedRefAssetIds(page, assetIds = []) {
+  if (page && typeof page === "object") {
+    uploadedRefAssetIdsByPage.set(page, new Set(assetIds.filter(Boolean)));
+  }
+}
+
+function getPageUploadedRefAssetIds(page) {
+  if (page && typeof page === "object") {
+    const stored = uploadedRefAssetIdsByPage.get(page);
+    if (stored) {
+      return Array.from(stored);
+    }
+  }
+  return [];
+}
+
+export function filterNewFlowImages(
+  currentImages = [],
+  beforeImages = [],
+  excludedAssetIds = [],
+  minimumNaturalWidth = 100,
+) {
+  const excludedIds = new Set([
+    ...beforeImages.map((img) => img?.assetId).filter(Boolean),
+    ...excludedAssetIds.filter(Boolean),
+  ]);
+  return currentImages.filter(
+    (img) => img?.assetId && !excludedIds.has(img.assetId) && (img.naturalWidth || 0) > minimumNaturalWidth,
+  );
+}
+
+export function findTargetAssetOptionIndex(options = [], { uploadedAssetId = null, expectedFilename = "" } = {}) {
+  if (uploadedAssetId) {
+    const byId = options.findIndex((opt) => opt?.assetId === uploadedAssetId && opt.hasImg && !opt.hasSpinner);
+    if (byId !== -1) {
+      return byId;
+    }
+    return -1;
+  }
+
+  const normalizedName = String(expectedFilename || "").trim().toLowerCase();
+  if (normalizedName) {
+    const stem = normalizedName.replace(/\.[^.]+$/, "");
+    const byName = options.findIndex((opt) => {
+      if (!opt?.hasImg || opt.hasSpinner) return false;
+      const text = String(opt.text || "").toLowerCase();
+      return text.includes(normalizedName) || (stem.length >= 4 && text.includes(stem));
+    });
+    if (byName !== -1) {
+      return byName;
+    }
+  }
+
+  return -1;
+}
+
+export function findNewlyAttachedAsset(beforeAttachments = [], currentAttachments = [], expectedAssetId = null) {
+  if (!Array.isArray(currentAttachments) || currentAttachments.length <= beforeAttachments.length) {
+    return null;
+  }
+
+  const beforeCounts = new Map();
+  for (const item of beforeAttachments) {
+    const key = item?.assetId || item?.src || "";
+    beforeCounts.set(key, (beforeCounts.get(key) || 0) + 1);
+  }
+
+  const added = [];
+  for (const item of currentAttachments) {
+    const key = item?.assetId || item?.src || "";
+    const remaining = beforeCounts.get(key) || 0;
+    if (remaining > 0) {
+      beforeCounts.set(key, remaining - 1);
+    } else {
+      added.push(item);
+    }
+  }
+
+  if (added.length === 0) {
+    return null;
+  }
+  if (expectedAssetId) {
+    const exact = added.find((item) => item?.assetId === expectedAssetId);
+    if (exact) {
+      return exact;
+    }
+  }
+  return added[added.length - 1];
+}
 
 export const FLOW_ASPECT_RATIOS = [
   "8:1",
@@ -465,54 +557,19 @@ async function configureGenerationSettings(page, siteProfile, resolved) {
   await page.waitForTimeout(300);
 }
 
-async function uploadReferenceImages(page, siteProfile, refs) {
-  if (!refs || refs.length === 0) {
-    return;
-  }
-
-  for (const refPath of refs) {
-    const addBtn = await findRequiredVisible(
-      page,
-      siteProfile.addAssetButtonSelectors || [],
-      "Google Flow add asset button",
-      "ELEMENT_NOT_FOUND",
-      8000,
-    );
-    await addBtn.click();
-    await page.waitForTimeout(400);
-
-    const uploadBtn = await findRequiredVisible(
-      page,
-      siteProfile.uploadMediaButtonSelectors || [],
-      "Google Flow upload media button",
-      "ELEMENT_NOT_FOUND",
-      8000,
-    );
-
-    const fileChooserPromise = page.waitForEvent("filechooser", { timeout: 10000 }).catch(() => null);
-    await uploadBtn.click();
-    const fileChooser = await fileChooserPromise;
-
-    if (fileChooser) {
-      await fileChooser.setFiles(refPath);
-    } else {
-      const fileInput = page.locator('input[type="file"]').last();
-      await fileInput.setInputFiles(refPath);
-    }
-
-    // Give Flow time to upload the asset and attach it to the prompt bar
-    await page.waitForTimeout(2500);
-    await page.keyboard.press("Escape").catch(() => {});
-    await page.waitForTimeout(400);
-  }
-}
-
-async function snapshotFlowImages(page, siteProfile) {
+export async function snapshotFlowImages(page, siteProfile = {}) {
   const minSize = siteProfile.minimumImageSize || 100;
   return page.evaluate((minimumImageSize) => {
     const seen = new Set();
     const items = [];
     for (const img of document.querySelectorAll("img")) {
+      if (
+        img.closest(
+          'flow-base-prompt-box, .base-prompt-box, [role="listbox"], [role="dialog"], .cdk-overlay-container, .cdk-overlay-pane',
+        )
+      ) {
+        continue;
+      }
       const src = img.currentSrc || img.getAttribute("src") || "";
       if (!src.includes("/asb/")) continue;
       const match = /\/asb\/([^=?#/]+)/.exec(src);
@@ -536,14 +593,615 @@ async function snapshotFlowImages(page, siteProfile) {
   }, minSize);
 }
 
+export async function snapshotPromptAttachments(page, siteProfile = {}) {
+  const attachmentSelectors = siteProfile.promptAttachmentImageSelectors || [
+    'flow-base-prompt-box img[src*="/asb/"]',
+    '.base-prompt-box img[src*="/asb/"]',
+    'img[alt="素材图片"][src*="/asb/"]',
+    'img[alt*="Ingredient" i][src*="/asb/"]',
+    'img[alt*="Asset" i][src*="/asb/"]',
+  ];
+  const promptBoxSelectors = siteProfile.promptBoxSelectors || ["flow-base-prompt-box", ".base-prompt-box"];
+
+  return page.evaluate(
+    ({ selectors, boxSelectors }) => {
+      const seenNodes = new Set();
+      const items = [];
+      const collect = (img) => {
+        if (!img || seenNodes.has(img)) return;
+        const rect = img.getBoundingClientRect();
+        if (rect.width <= 0 || rect.height <= 0) return;
+        const src = img.currentSrc || img.getAttribute("src") || "";
+        if (!src) return;
+        seenNodes.add(img);
+        const match = /\/asb\/([^=?#/]+)/.exec(src);
+        items.push({
+          assetId: match ? match[1] : null,
+          src,
+          alt: img.getAttribute("alt") || "",
+          width: Math.round(rect.width),
+          height: Math.round(rect.height),
+        });
+      };
+
+      for (const selector of selectors) {
+        try {
+          for (const img of document.querySelectorAll(selector)) {
+            collect(img);
+          }
+        } catch {
+          // ignore unsupported selector
+        }
+      }
+
+      if (items.length === 0) {
+        for (const boxSel of boxSelectors) {
+          const box = document.querySelector(boxSel);
+          if (!box) continue;
+          for (const img of box.querySelectorAll("img")) {
+            const rect = img.getBoundingClientRect();
+            if (rect.width >= 20 && rect.height >= 20) {
+              collect(img);
+            }
+          }
+        }
+      }
+
+      return items;
+    },
+    { selectors: attachmentSelectors, boxSelectors: promptBoxSelectors },
+  );
+}
+
+export async function inspectAssetPickerState(page, siteProfile = {}) {
+  const listboxSelectors = siteProfile.assetPickerListboxSelectors || ['[role="listbox"]'];
+  return page.evaluate((lbSelectors) => {
+    const isVisibleEl = (el) => {
+      if (!el) return false;
+      const rect = el.getBoundingClientRect();
+      if (rect.width <= 0 || rect.height <= 0) return false;
+      const style = getComputedStyle(el);
+      return style.visibility !== "hidden" && style.display !== "none" && style.opacity !== "0";
+    };
+
+    let listbox = null;
+    for (const sel of lbSelectors) {
+      for (const candidate of document.querySelectorAll(sel)) {
+        if (isVisibleEl(candidate)) {
+          listbox = candidate;
+          break;
+        }
+      }
+      if (listbox) break;
+    }
+
+    const options = [];
+    if (listbox) {
+      const seenOpts = new Set();
+      const rawOpts = listbox.querySelectorAll('[role="option"], button.asset-item');
+      for (const opt of rawOpts) {
+        if (seenOpts.has(opt)) continue;
+        seenOpts.add(opt);
+        if (!isVisibleEl(opt)) continue;
+        const text = (opt.innerText || "").trim();
+        const img = opt.querySelector("img");
+        const src = img ? img.currentSrc || img.getAttribute("src") || "" : "";
+        const match = /\/asb\/([^=?#/]+)/.exec(src);
+        const hasSpinner =
+          Boolean(opt.querySelector('[role="progressbar"], mat-spinner, mat-progress-spinner, [aria-busy="true"]')) ||
+          (!img && Boolean(opt.querySelector("svg"))) ||
+          /正在上传|Uploading/i.test(text);
+        const isActive =
+          opt.classList.contains("asset-item-active") || opt.getAttribute("aria-selected") === "true";
+        const disabled = Boolean(opt.disabled || opt.getAttribute("aria-disabled") === "true");
+        options.push({
+          index: options.length,
+          text,
+          assetId: match ? match[1] : null,
+          hasImg: Boolean(img),
+          hasSpinner,
+          isActive,
+          disabled,
+        });
+        if (options.length >= 30) break;
+      }
+    }
+
+    let modalRoot = null;
+    if (listbox) {
+      let node = listbox.parentElement;
+      for (let depth = 0; depth < 8 && node && node.tagName !== "MAIN" && node.tagName !== "BODY"; depth += 1) {
+        const hasModalButtons = Boolean(
+          node.querySelector("button.detail-add-to-prompt-btn") ||
+            Array.from(node.querySelectorAll("button")).some((btn) =>
+              /添加到提示|Add to prompt|上传媒体|Upload media/i.test(
+                `${btn.innerText || ""} ${btn.getAttribute("aria-label") || ""}`,
+              ),
+            ),
+        );
+        if (hasModalButtons) {
+          modalRoot = node;
+          break;
+        }
+        node = node.parentElement;
+      }
+    }
+
+    let previewAssetId = null;
+    if (modalRoot) {
+      for (const img of modalRoot.querySelectorAll('img[src*="/asb/"]')) {
+        if (listbox && listbox.contains(img)) continue;
+        const rect = img.getBoundingClientRect();
+        if (rect.width < 60 || rect.height < 60) continue;
+        const src = img.currentSrc || img.getAttribute("src") || "";
+        const match = /\/asb\/([^=?#/]+)/.exec(src);
+        if (match) {
+          previewAssetId = match[1];
+          break;
+        }
+      }
+    }
+    if (!previewAssetId) {
+      const fallbackPreview = document.querySelector('img[alt*="预览"][src*="/asb/"], img[alt*="Preview" i][src*="/asb/"]');
+      if (fallbackPreview && isVisibleEl(fallbackPreview)) {
+        const src = fallbackPreview.currentSrc || fallbackPreview.getAttribute("src") || "";
+        const match = /\/asb\/([^=?#/]+)/.exec(src);
+        if (match) {
+          previewAssetId = match[1];
+        }
+      }
+    }
+
+    let confirmBtn = null;
+    const scope = modalRoot || document;
+    const directConfirm = scope.querySelector("button.detail-add-to-prompt-btn");
+    if (directConfirm && isVisibleEl(directConfirm)) {
+      confirmBtn = directConfirm;
+    } else {
+      for (const btn of scope.querySelectorAll("button")) {
+        if (!isVisibleEl(btn)) continue;
+        const label = `${(btn.innerText || "").trim()} ${btn.getAttribute("aria-label") || ""}`.trim();
+        if (/添加到提示|Add to prompt/i.test(label)) {
+          confirmBtn = btn;
+          break;
+        }
+      }
+    }
+
+    const confirmVisible = Boolean(confirmBtn);
+    const confirmEnabled = Boolean(
+      confirmBtn && !confirmBtn.disabled && confirmBtn.getAttribute("aria-disabled") !== "true",
+    );
+    const bodyProgressCount = document.querySelectorAll('[role="progressbar"], [aria-busy="true"]').length;
+    const hasUploadingSpinner = options.some((opt) => opt.hasSpinner);
+
+    return {
+      isOpen: Boolean(listbox || confirmVisible),
+      hasUploadingSpinner,
+      bodyProgressCount,
+      options,
+      previewAssetId,
+      confirmVisible,
+      confirmEnabled,
+    };
+  }, listboxSelectors);
+}
+
+async function dismissAssetPickerIfOpen(page, siteProfile, hooks) {
+  const inspect = hooks.inspectAssetPickerState || inspectAssetPickerState;
+  const sleep = hooks.sleep || ((ms) => page.waitForTimeout(ms));
+  let state = await inspect(page, siteProfile);
+  if (!state.isOpen) {
+    return;
+  }
+
+  await page.keyboard.press("Escape").catch(() => {});
+  await sleep(350);
+  state = await inspect(page, siteProfile);
+  if (!state.isOpen) {
+    return;
+  }
+
+  const findOpt = hooks.findOptionalVisible || findOptionalVisible;
+  const toggleBtn = await findOpt(page, siteProfile.addAssetButtonSelectors || [], 1500);
+  if (toggleBtn) {
+    await toggleBtn.click().catch(() => {});
+    await sleep(350);
+  }
+}
+
+async function clickEnabledConfirmButton(page, siteProfile, hooks, timeoutMs = 5000) {
+  if (hooks.clickConfirmButton) {
+    return hooks.clickConfirmButton(page, siteProfile, timeoutMs);
+  }
+  const confirmSelectors = siteProfile.assetConfirmButtonSelectors || [
+    "button.detail-add-to-prompt-btn",
+    'button:has-text("添加到提示")',
+    'button:has-text("Add to prompt")',
+    'button[aria-label*="添加到提示"]',
+    'button[aria-label*="Add to prompt" i]',
+  ];
+  const findOpt = hooks.findOptionalVisible || findOptionalVisible;
+  const sleep = hooks.sleep || ((ms) => page.waitForTimeout(ms));
+  const confirmBtn = await findOpt(page, confirmSelectors, timeoutMs);
+  if (!confirmBtn) {
+    return false;
+  }
+
+  const enableDeadline = Date.now() + timeoutMs;
+  while (Date.now() < enableDeadline) {
+    const disabled = await confirmBtn.isDisabled().catch(() => false);
+    if (!disabled) break;
+    await sleep(200);
+  }
+  if (await confirmBtn.isDisabled().catch(() => false)) {
+    return false;
+  }
+  await confirmBtn.click();
+  return true;
+}
+
+export async function interactWithAssetOption(
+  page,
+  siteProfile,
+  optionIndex,
+  action,
+  hooks = {},
+  targetAssetId = null,
+) {
+  if (action === "hover" && hooks.hoverOption) {
+    return hooks.hoverOption(page, siteProfile, optionIndex, targetAssetId);
+  }
+  if (action === "click" && hooks.clickOption) {
+    return hooks.clickOption(page, siteProfile, optionIndex, targetAssetId);
+  }
+  const optionSelectors = siteProfile.assetPickerOptionSelectors || [
+    '[role="listbox"] [role="option"]',
+    '[role="listbox"] button.asset-item',
+  ];
+  for (const selector of optionSelectors) {
+    const locator = page.locator(selector);
+    const count = await locator.count().catch(() => 0);
+    if (count === 0) continue;
+
+    const visibleOptions = [];
+    for (let i = 0; i < count; i += 1) {
+      const candidate = locator.nth(i);
+      if (!(await isLocatorVisible(candidate))) continue;
+      visibleOptions.push(candidate);
+      if (targetAssetId) {
+        const optAssetId = await candidate
+          .evaluate((el) => {
+            const img = el.querySelector("img");
+            const src = img ? img.currentSrc || img.getAttribute("src") || "" : "";
+            const match = /\/asb\/([^=?#/]+)/.exec(src);
+            return match ? match[1] : null;
+          })
+          .catch(() => null);
+        if (optAssetId === targetAssetId) {
+          if (action === "hover") {
+            await candidate.hover().catch(() => {});
+          } else {
+            await candidate.click();
+          }
+          return true;
+        }
+      }
+    }
+
+    if (visibleOptions.length > optionIndex) {
+      const target = visibleOptions[optionIndex];
+      if (action === "hover") {
+        await target.hover().catch(() => {});
+      } else {
+        await target.click();
+      }
+      return true;
+    }
+  }
+  return false;
+}
+
+async function uploadSingleReferenceImage(page, siteProfile, refPath, hooks = {}, knownUploadedAssetIds = []) {
+  const snapshotGrid = hooks.snapshotFlowImages || snapshotFlowImages;
+  const snapshotPrompt = hooks.snapshotPromptAttachments || snapshotPromptAttachments;
+  const inspectPicker = hooks.inspectAssetPickerState || inspectAssetPickerState;
+  const findReq = hooks.findRequiredVisible || findRequiredVisible;
+  const sleep = hooks.sleep || ((ms) => page.waitForTimeout(ms));
+  const pollMs = hooks.pollIntervalMs ?? 400;
+  const uploadTimeoutMs = hooks.uploadTimeoutMs ?? siteProfile.refUploadTimeoutMs ?? DEFAULT_REF_UPLOAD_TIMEOUT_MS;
+  const reopenTimeoutMs = hooks.reopenTimeoutMs ?? 8000;
+  const attachTimeoutMs = hooks.attachTimeoutMs ?? 8000;
+  const idleFallbackMs = hooks.idleFallbackMs ?? 2500;
+
+  const expectedFilename = path.basename(refPath);
+  const beforeGridImages = await snapshotGrid(page, siteProfile);
+  const beforeAttachments = await snapshotPrompt(page, siteProfile);
+  const beforeAttachmentCount = beforeAttachments.length;
+
+  // 1. Open asset picker modal (if not already open), snapshot existing picker IDs, and trigger local file upload
+  let beforePickerState = await inspectPicker(page, siteProfile);
+  if (!beforePickerState.isOpen) {
+    const addBtn = await findReq(
+      page,
+      siteProfile.addAssetButtonSelectors || [],
+      "Google Flow add asset button",
+      "ELEMENT_NOT_FOUND",
+      8000,
+    );
+    await addBtn.click();
+    await sleep(400);
+    beforePickerState = await inspectPicker(page, siteProfile);
+  }
+
+  const beforeKnownIds = new Set([
+    ...beforeGridImages.map((img) => img.assetId).filter(Boolean),
+    ...(beforePickerState?.options || []).map((opt) => opt.assetId).filter(Boolean),
+    ...knownUploadedAssetIds.filter(Boolean),
+  ]);
+  if (beforePickerState?.previewAssetId) {
+    beforeKnownIds.add(beforePickerState.previewAssetId);
+  }
+
+  const uploadBtn = await findReq(
+    page,
+    siteProfile.uploadMediaButtonSelectors || [],
+    "Google Flow upload media button",
+    "ELEMENT_NOT_FOUND",
+    8000,
+  );
+
+  const fileChooserPromise = page.waitForEvent("filechooser", { timeout: 10000 }).catch(() => null);
+  await uploadBtn.click();
+  const fileChooser = await fileChooserPromise;
+
+  if (fileChooser) {
+    await fileChooser.setFiles(refPath);
+  } else {
+    const fileInput = page.locator('input[type="file"]').last();
+    await fileInput.setInputFiles(refPath);
+  }
+
+  // 2. Wait until upload completes (spinner gone + new asset appears in grid/picker, or auto-attached to prompt bar)
+  const uploadDeadline = Date.now() + uploadTimeoutMs;
+  let uploadedAssetId = null;
+  let sawUploadInProgress = false;
+  let idleSince = 0;
+  let autoAttachedAsset = null;
+  let uploadCompleted = false;
+  let pickerState = null;
+
+  while (Date.now() < uploadDeadline) {
+    await sleep(pollMs);
+    pickerState = await inspectPicker(page, siteProfile);
+    const currentAttachments = await snapshotPrompt(page, siteProfile);
+    const currentGrid = await snapshotGrid(page, siteProfile);
+
+    const newGridImage = currentGrid.find((img) => !beforeKnownIds.has(img.assetId) && (img.naturalWidth || 0) > 0);
+    if (newGridImage && !uploadedAssetId) {
+      uploadedAssetId = newGridImage.assetId;
+    }
+
+    if (!uploadedAssetId) {
+      // Only trust top-of-list (newest-first Recent sort) so lazy-loaded lower rows never hijack uploadedAssetId
+      const topOpt = pickerState.options[0];
+      if (
+        topOpt &&
+        topOpt.index === 0 &&
+        topOpt.assetId &&
+        !beforeKnownIds.has(topOpt.assetId) &&
+        topOpt.hasImg &&
+        !topOpt.hasSpinner
+      ) {
+        uploadedAssetId = topOpt.assetId;
+      }
+    }
+
+    if (pickerState.hasUploadingSpinner || pickerState.bodyProgressCount > 0) {
+      sawUploadInProgress = true;
+      idleSince = 0;
+    }
+
+    // Fallback path: Flow auto-attached the uploaded image directly to the prompt bar
+    const newlyAttached = findNewlyAttachedAsset(beforeAttachments, currentAttachments, uploadedAssetId);
+    const autoAttachSettled =
+      Boolean(newlyAttached?.assetId || uploadedAssetId) || pickerState.bodyProgressCount === 0;
+    if (newlyAttached && !pickerState.hasUploadingSpinner && autoAttachSettled) {
+      autoAttachedAsset = newlyAttached;
+      uploadCompleted = true;
+      break;
+    }
+
+    // Standard path: new asset appeared and upload spinner is gone
+    if (uploadedAssetId && !pickerState.hasUploadingSpinner) {
+      uploadCompleted = true;
+      break;
+    }
+
+    // Dedupe fallback: upload spinner ran and settled cleanly even if Flow reused an existing assetId
+    if (sawUploadInProgress && !pickerState.hasUploadingSpinner && pickerState.bodyProgressCount === 0) {
+      if (!idleSince) {
+        idleSince = Date.now();
+      } else if (Date.now() - idleSince >= idleFallbackMs) {
+        uploadCompleted = true;
+        break;
+      }
+    }
+  }
+
+  if (!uploadCompleted) {
+    throw new CliError(
+      "REF_UPLOAD_FAILED",
+      `Timed out waiting for Google Flow reference image upload to complete: ${expectedFilename}`,
+      { exitCode: 4 },
+    );
+  }
+
+  // 3. If not auto-attached, select the newly uploaded asset and click confirm ("添加到提示" / "Add to prompt")
+  if (!autoAttachedAsset) {
+    let targetIndex = findTargetAssetOptionIndex(pickerState?.options || [], {
+      uploadedAssetId,
+      expectedFilename,
+    });
+
+    // Flow's open asset-picker modal often leaves the freshly uploaded top row on a placeholder icon
+    // while preview + "添加到提示" stay bound to the previous asset. Reopening refreshes the list cleanly.
+    if (targetIndex === -1 || !pickerState?.isOpen) {
+      await dismissAssetPickerIfOpen(page, siteProfile, hooks);
+      const reopenBtn = await findReq(
+        page,
+        siteProfile.addAssetButtonSelectors || [],
+        "Google Flow add asset button",
+        "ELEMENT_NOT_FOUND",
+        8000,
+      );
+      await reopenBtn.click();
+
+      const reopenDeadline = Date.now() + reopenTimeoutMs;
+      while (Date.now() < reopenDeadline) {
+        await sleep(Math.min(pollMs, 300));
+        pickerState = await inspectPicker(page, siteProfile);
+        targetIndex = findTargetAssetOptionIndex(pickerState.options, {
+          uploadedAssetId,
+          expectedFilename,
+        });
+        if (targetIndex !== -1) {
+          break;
+        }
+        if (!uploadedAssetId && pickerState.options[0]?.hasImg && !pickerState.options[0]?.hasSpinner) {
+          targetIndex = 0;
+          break;
+        }
+      }
+    }
+
+    if (targetIndex === -1) {
+      throw new CliError(
+        "REF_ATTACH_FAILED",
+        `Uploaded reference image (${expectedFilename}) did not appear as a selectable item in Google Flow asset picker.`,
+        { exitCode: 3 },
+      );
+    }
+
+    const targetOpt = pickerState.options[targetIndex];
+    const targetAssetId = uploadedAssetId || targetOpt?.assetId || null;
+
+    // Ensure preview is focused on our uploaded asset before clicking confirm ("添加到提示" / "Add to prompt")
+    if (targetAssetId && pickerState.previewAssetId !== targetAssetId) {
+      await interactWithAssetOption(page, siteProfile, targetIndex, "hover", hooks, targetAssetId);
+      await sleep(Math.min(pollMs, 300));
+      pickerState = await inspectPicker(page, siteProfile);
+    }
+
+    const previewMatchesTarget =
+      !targetAssetId || pickerState.previewAssetId === targetAssetId || (targetIndex === 0 && !pickerState.previewAssetId && targetOpt?.isActive);
+
+    let confirmed = false;
+    if (previewMatchesTarget && pickerState.confirmVisible) {
+      confirmed = await clickEnabledConfirmButton(page, siteProfile, hooks, 5000);
+    }
+
+    if (!confirmed) {
+      // Fallback: clicking a ready asset option in Flow attaches it directly or focuses preview for confirm
+      const clickedOption = await interactWithAssetOption(page, siteProfile, targetIndex, "click", hooks, targetAssetId);
+      if (clickedOption) {
+        await sleep(Math.min(pollMs, 350));
+        const postClickState = await inspectPicker(page, siteProfile);
+        const postClickAttachments = await snapshotPrompt(page, siteProfile);
+        const postClickPreviewMatches =
+          !targetAssetId || !postClickState.previewAssetId || postClickState.previewAssetId === targetAssetId;
+        if (
+          postClickAttachments.length <= beforeAttachmentCount &&
+          postClickState.isOpen &&
+          postClickState.confirmVisible &&
+          postClickPreviewMatches
+        ) {
+          await clickEnabledConfirmButton(page, siteProfile, hooks, 3000);
+        }
+      }
+    }
+  }
+
+  // 4. Verify the reference image thumbnail is actually attached to the prompt bar
+  const attachDeadline = Date.now() + attachTimeoutMs;
+  let verifiedAttachment = autoAttachedAsset;
+  let retriedAttach = false;
+
+  while (!verifiedAttachment && Date.now() < attachDeadline) {
+    const currentAttachments = await snapshotPrompt(page, siteProfile);
+    const candidate = findNewlyAttachedAsset(beforeAttachments, currentAttachments, uploadedAssetId);
+    if (candidate) {
+      verifiedAttachment = candidate;
+      break;
+    }
+
+    if (!retriedAttach && Date.now() > attachDeadline - attachTimeoutMs / 2) {
+      const stateNow = await inspectPicker(page, siteProfile);
+      if (stateNow.isOpen && stateNow.confirmVisible) {
+        const idx = findTargetAssetOptionIndex(stateNow.options, { uploadedAssetId, expectedFilename });
+        if (!uploadedAssetId || stateNow.previewAssetId === uploadedAssetId) {
+          await clickEnabledConfirmButton(page, siteProfile, hooks, 2000);
+          retriedAttach = true;
+        } else if (idx !== -1) {
+          await interactWithAssetOption(page, siteProfile, idx, "click", hooks, uploadedAssetId);
+          retriedAttach = true;
+        }
+      }
+    }
+    await sleep(Math.min(pollMs, 300));
+  }
+
+  if (!verifiedAttachment) {
+    throw new CliError(
+      "REF_ATTACH_FAILED",
+      `Reference image (${expectedFilename}) did not attach to the Google Flow prompt bar.`,
+      { exitCode: 3 },
+    );
+  }
+
+  if (uploadedAssetId && verifiedAttachment.assetId && verifiedAttachment.assetId !== uploadedAssetId) {
+    throw new CliError(
+      "REF_ATTACH_FAILED",
+      `Attached wrong asset to Google Flow prompt bar for ${expectedFilename} (expected ${uploadedAssetId}, got ${verifiedAttachment.assetId}).`,
+      { exitCode: 3 },
+    );
+  }
+
+  // 5. Ensure the asset picker modal is cleanly closed before proceeding
+  await dismissAssetPickerIfOpen(page, siteProfile, hooks);
+
+  return Array.from(new Set([uploadedAssetId, verifiedAttachment.assetId].filter(Boolean)));
+}
+
+export async function uploadReferenceImages(page, siteProfile, refs, hooks = {}) {
+  if (!refs || refs.length === 0) {
+    setPageUploadedRefAssetIds(page, []);
+    return [];
+  }
+
+  const uploadedAssetIds = [];
+  for (const refPath of refs) {
+    const ids = await uploadSingleReferenceImage(page, siteProfile, refPath, hooks, uploadedAssetIds);
+    for (const id of ids) {
+      if (!uploadedAssetIds.includes(id)) {
+        uploadedAssetIds.push(id);
+      }
+    }
+  }
+
+  setPageUploadedRefAssetIds(page, uploadedAssetIds);
+  return uploadedAssetIds;
+}
+
 async function prepareForGeneration(page, siteProfile, genOptions = {}) {
+  setPageUploadedRefAssetIds(page, []);
   const resolved = validateOptions(genOptions, siteProfile);
   const projectInfo = await ensureTargetProject(page, siteProfile, resolved);
   await ensureDirectGenerationMode(page, siteProfile);
   await configureGenerationSettings(page, siteProfile, resolved);
-  await uploadReferenceImages(page, siteProfile, resolved.refs);
+  const uploadedRefAssetIds = await uploadReferenceImages(page, siteProfile, resolved.refs);
 
-  // Store resolved run state on page-scoped symbol? Better: return metadata that generate.js can carry
+  // Store resolved run state on page-scoped WeakMap + return metadata that generate.js can carry
   return {
     projectName: projectInfo.projectName,
     projectUrl: projectInfo.projectUrl,
@@ -553,17 +1211,27 @@ async function prepareForGeneration(page, siteProfile, genOptions = {}) {
     count: resolved.count,
     resolution: resolved.resolution,
     refs: resolved.refs,
+    uploadedRefAssetIds,
   };
 }
 
-async function submitPrompt(page, siteProfile, prompt, genOptions = {}) {
+export async function submitPrompt(page, siteProfile, prompt, genOptions = {}) {
   const resolved = validateOptions(genOptions, siteProfile);
 
-  // Dismiss any leftover popover (e.g. asset picker or settings menu) before filling & clicking submit
-  await page.keyboard.press("Escape").catch(() => {});
-  await page.waitForTimeout(250);
+  // Dismiss any leftover popover (e.g. asset picker or settings menu) only if one is visible
+  const hasOverlay = await findOptionalVisible(
+    page,
+    ['[role="listbox"]', '[role="menu"]', '[role="dialog"]'],
+    300,
+  );
+  if (hasOverlay) {
+    await page.keyboard.press("Escape").catch(() => {});
+    await page.waitForTimeout(250);
+  }
 
+  // Snapshot grid strictly AFTER reference image upload/attachment has completed and settled
   const beforeImages = await snapshotFlowImages(page, siteProfile);
+  const excludedAssetIds = getPageUploadedRefAssetIds(page);
 
   const input = await findRequiredVisible(
     page,
@@ -578,9 +1246,12 @@ async function submitPrompt(page, siteProfile, prompt, genOptions = {}) {
   if (tagName === "textarea" || tagName === "input") {
     await input.fill(prompt);
   } else {
-    const modifier = process.platform === "darwin" ? "Meta" : "Control";
-    await page.keyboard.press(`${modifier}+A`).catch(() => {});
-    await page.keyboard.press("Backspace").catch(() => {});
+    const existingText = (await input.innerText().catch(() => "")).trim();
+    if (existingText.length > 0) {
+      const modifier = process.platform === "darwin" ? "Meta" : "Control";
+      await page.keyboard.press(`${modifier}+A`).catch(() => {});
+      await page.keyboard.press("Backspace").catch(() => {});
+    }
     await page.keyboard.insertText(prompt);
   }
 
@@ -606,18 +1277,23 @@ async function submitPrompt(page, siteProfile, prompt, genOptions = {}) {
 
   return {
     beforeImages,
+    excludedAssetIds,
     expectedCount: resolved.count,
   };
 }
 
-async function waitForResults(page, siteProfile, { beforeImages = [], expectedCount = 4, timeoutMs = 180000, pollIntervalMs = 1500 } = {}) {
-  const beforeIds = new Set(beforeImages.map((img) => img.assetId));
+export async function waitForResults(
+  page,
+  siteProfile,
+  { beforeImages = [], excludedAssetIds = [], expectedCount = 4, timeoutMs = 180000, pollIntervalMs = 1500 } = {},
+) {
+  const allExcludedAssetIds = Array.from(new Set([...excludedAssetIds, ...getPageUploadedRefAssetIds(page)]));
   const deadline = Date.now() + (timeoutMs || siteProfile.generationTimeoutMs || 180000);
   let lastPartialSeenAt = 0;
 
   while (Date.now() < deadline) {
     const current = await snapshotFlowImages(page, siteProfile);
-    const newImages = current.filter((img) => !beforeIds.has(img.assetId) && img.naturalWidth > 100);
+    const newImages = filterNewFlowImages(current, beforeImages, allExcludedAssetIds, 100);
 
     const progressCount = await page
       .evaluate(() => {
