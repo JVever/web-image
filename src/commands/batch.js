@@ -132,6 +132,7 @@ export async function runBatch(options = {}, deps = {}) {
       aspectRatio: options.aspectRatio ?? rawJob.aspectRatio ?? manifestDefaults.aspectRatio,
       count: options.count ?? rawJob.count ?? manifestDefaults.count,
       resolution: options.resolution ?? rawJob.resolution ?? manifestDefaults.resolution,
+      thinking: options.thinking ?? rawJob.thinking ?? manifestDefaults.thinking,
       refs: mergedRefs,
     });
 
@@ -272,6 +273,7 @@ export async function runBatch(options = {}, deps = {}) {
           reservationId: usedSlot.reservationId || null,
           weight: job.weight,
         },
+        ...(prepareMeta && Object.keys(prepareMeta).length > 0 ? { meta: prepareMeta } : {}),
       });
     }
 

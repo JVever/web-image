@@ -5,16 +5,23 @@ import { fileURLToPath } from "node:url";
 import {
   FLOW_ASPECT_RATIOS,
   extractFlowAssetId,
+  extractGeneratedMediaIds,
   filterNewFlowImages,
   findNewlyAttachedAsset,
   findTargetAssetOptionIndex,
   flowProvider,
   inspectAssetPickerState,
   interactWithAssetOption,
+  isFlowGenerateResponse,
+  keepTopOfGridImages,
+  matchCapturedMediaToTiles,
+  nativeResolutionFor,
+  planFlowPersistence,
   resolveFlowAspectRatio,
   resolveFlowCount,
   resolveFlowModel,
   resolveFlowResolution,
+  resolveFlowThinking,
   snapshotFlowImages,
   toOriginalFlowImageUrl,
   uploadReferenceImages,
@@ -47,7 +54,12 @@ test("flowProvider exposes the unified site provider interface", () => {
 test("default flow site profile ships expected defaults and selectors", async () => {
   const profile = await flowProvider.loadSiteProfile(flowSiteProfilePath);
   assert.equal(profile.url, "https://flow.google.com/");
-  assert.equal(profile.defaultModel, "nano-banana-pro");
+  assert.equal(profile.defaultModel, "nano-banana-3");
+  assert.ok(profile.modelButtonSelectors.some((s) => s.includes("选择模型系列")));
+  assert.ok(profile.settingsPanelSelectors.includes("flow-prompt-box-settings"));
+  assert.ok(profile.resolutionToggleGroupSelectors.some((s) => s.includes("图片分辨率")));
+  assert.ok(profile.countToggleGroupSelectors.some((s) => s.includes("输出数量")));
+  assert.ok(profile.generateRpcIds.includes("ogiZ0b"));
   assert.equal(profile.defaultCount, 4);
   assert.equal(profile.defaultResolution, "1k");
   assert.ok(Array.isArray(profile.settingsTriggerSelectors) && profile.settingsTriggerSelectors.length > 0);
@@ -59,11 +71,18 @@ test("default flow site profile ships expected defaults and selectors", async ()
   assert.ok(profile.refUploadTimeoutMs >= 10000);
 });
 
-test("resolveFlowModel maps aliases and rejects unknown models", () => {
-  assert.equal(resolveFlowModel("").canonical, "nano-banana-pro");
-  assert.equal(resolveFlowModel("pro").canonical, "nano-banana-pro");
+test("resolveFlowModel maps aliases, rejects retired and unknown models", () => {
+  assert.equal(resolveFlowModel("").canonical, "nano-banana-3");
+  assert.equal(resolveFlowModel("nb3").canonical, "nano-banana-3");
   assert.equal(resolveFlowModel("Nano Banana 2.1").canonical, "nano-banana-2.1");
-  assert.equal(resolveFlowModel("lite").canonical, "nano-banana-2-lite");
+  for (const retired of ["nano-banana-pro", "pro", "lite", "nano-banana-2-lite"]) {
+    assert.throws(
+      () => resolveFlowModel(retired),
+      (err) => err.code === "INVALID_OPTION" && /no longer offers/.test(err.message) && /nano-banana-3/.test(err.message),
+    );
+  }
+  assert.ok(resolveFlowModel("nano-banana-3").menuPattern.test("🍌 Nano Banana 3 arrow_drop_down"));
+  assert.ok(!resolveFlowModel("nano-banana-3").menuPattern.test("🍌 Nano Banana 2.1"));
   assert.throws(
     () => resolveFlowModel("veo-3"),
     (err) => err.code === "INVALID_OPTION",
@@ -119,7 +138,7 @@ test("validateOptions returns normalized defaults and verifies reference file ex
   const profile = await flowProvider.loadSiteProfile(flowSiteProfilePath);
   const resolved = validateOptions({ project: "Onboarding Hero Assets", aspectRatio: "3:4", resolution: "4k" }, profile);
   assert.equal(resolved.projectName, "Onboarding Hero Assets");
-  assert.equal(resolved.model, "nano-banana-pro");
+  assert.equal(resolved.model, "nano-banana-3");
   assert.equal(resolved.count, 4);
   assert.equal(resolved.aspectRatio, "3:4");
   assert.equal(resolved.resolution, "4k");
@@ -1039,4 +1058,120 @@ test("interactWithAssetOption targets matching visible assetId despite hidden op
   const ok = await interactWithAssetOption(page, profile, 0, "click", {}, "TARGET_ASSET");
   assert.equal(ok, true);
   assert.deepEqual(clicked, ["TARGET_ASSET"]);
+});
+
+test("extractGeneratedMediaIds reads flow-content media ids from the generate RPC body", () => {
+  const body =
+    ')]}\'\n1349\n[["wrb.fr","ogiZ0b","[[[\\"938a9a16-bbcf-4513-be2f-ca3c056524f3\\",null,\\"0821e9de-2a5f-4f3c-8bcb-cca8c901628b\\",[\\"https://flow-content.google/image/938a9a16-bbcf-4513-be2f-ca3c056524f3?Expires\\\\u003d1\\"],[\\"https://flow-content.google/image/938a9a16-bbcf-4513-be2f-ca3c056524f3?x\\"],[\\"https:\\\\/\\\\/flow-content.google\\\\/image\\\\/11111111-2222-4333-8444-555555555555?x\\"]]]"]]';
+  assert.deepEqual(extractGeneratedMediaIds(body), [
+    "938a9a16-bbcf-4513-be2f-ca3c056524f3",
+    "11111111-2222-4333-8444-555555555555",
+  ]);
+  assert.deepEqual(extractGeneratedMediaIds("no media here 0821e9de-2a5f-4f3c-8bcb-cca8c901628b"), []);
+});
+
+test("isFlowGenerateResponse matches the generate rpc id, or media plus prompt text as fallback", () => {
+  const prompt = "A single red apple on a plain white table, soft daylight, minimal studio photo";
+  const genUrl = "https://flow.google.com/_/AiSandboxAngularFrontend/data/batchexecute?rpcids=ogiZ0b&source-path=%2Fproject%2Fx";
+  assert.equal(isFlowGenerateResponse(genUrl, "", prompt), true);
+  const otherUrl = "https://flow.google.com/_/AiSandboxAngularFrontend/data/batchexecute?rpcids=as29s";
+  const mediaBody = `[\\"${prompt}\\",\\"https://flow-content.google/image/938a9a16-bbcf-4513-be2f-ca3c056524f3?x\\"]`;
+  assert.equal(isFlowGenerateResponse(otherUrl, mediaBody, prompt), true, "renamed rpc still matched by prompt + media");
+  assert.equal(isFlowGenerateResponse(otherUrl, mediaBody, "A completely different prompt about mountains"), false);
+  assert.equal(isFlowGenerateResponse("https://www.google-analytics.com/g/collect", mediaBody, prompt), false);
+});
+
+test("matchCapturedMediaToTiles waits for every generated tile, ignores echoed refs, never picks other tiles", () => {
+  const tiles = [
+    { assetId: "GEN_A", mediaId: "aaaaaaaa-0000-4000-8000-000000000001", naturalWidth: 512, domIndex: 0 },
+    { assetId: "REF_1", mediaId: "aaaaaaaa-0000-4000-8000-0000000000ff", naturalWidth: 512, domIndex: 1 },
+    { assetId: "OLD_LATE", mediaId: "aaaaaaaa-0000-4000-8000-000000000009", naturalWidth: 512, domIndex: 2 },
+  ];
+  const ids = ["aaaaaaaa-0000-4000-8000-000000000001", "aaaaaaaa-0000-4000-8000-000000000002"];
+  assert.equal(matchCapturedMediaToTiles(ids, tiles), null, "second generated tile not rendered yet");
+  const loading = [...tiles, { assetId: "GEN_B", mediaId: ids[1], naturalWidth: 0, domIndex: 3 }];
+  assert.equal(matchCapturedMediaToTiles(ids, loading), null, "second tile still loading");
+  const ready = [...tiles, { assetId: "GEN_B", mediaId: ids[1].toUpperCase(), naturalWidth: 512, domIndex: 3 }];
+  assert.deepEqual(matchCapturedMediaToTiles(ids, ready).map((t) => t.assetId), ["GEN_A", "GEN_B"]);
+  assert.deepEqual(
+    matchCapturedMediaToTiles([...ids, "aaaaaaaa-0000-4000-8000-0000000000ff"], ready, ["REF_1"]).map((t) => t.assetId),
+    ["GEN_A", "GEN_B"],
+  );
+});
+
+test("keepTopOfGridImages rejects old tiles that lazy-loaded below the baseline (2026-12-08 mismatch)", () => {
+  const before = [{ assetId: "B1" }, { assetId: "B2" }];
+  const current = [
+    { assetId: "NEW_1", domIndex: 0 },
+    { assetId: "B1", domIndex: 1 },
+    { assetId: "B2", domIndex: 2 },
+    { assetId: "LATE_OLD", domIndex: 3 },
+  ];
+  const diff = filterNewFlowImages(
+    current.map((c) => ({ ...c, naturalWidth: 512 })),
+    before,
+    [],
+    100,
+  );
+  assert.deepEqual(diff.map((d) => d.assetId), ["NEW_1", "LATE_OLD"]);
+  assert.deepEqual(keepTopOfGridImages(diff, current, before).map((d) => d.assetId), ["NEW_1"]);
+  assert.deepEqual(keepTopOfGridImages(diff, current, []).map((d) => d.assetId), ["NEW_1", "LATE_OLD"]);
+});
+
+test("waitForResults returns exactly the media ids from the generate response, even when other tiles look new", async () => {
+  const profile = await flowProvider.loadSiteProfile(flowSiteProfilePath);
+  const genId = "be3227ac-1e79-46b8-95d7-95383ddb09a0";
+  const page = {
+    on: () => {},
+    off: () => {},
+    waitForTimeout: async () => {},
+    evaluate: async (_fn, arg) =>
+      typeof arg === "number"
+        ? [
+            { assetId: "OLD_LATE", mediaId: "11111111-1111-4111-8111-111111111111", src: "https://flow.google.com/asb/OLD_LATE=s512", naturalWidth: 512, domIndex: 0 },
+            { assetId: "GEN", mediaId: genId, src: "https://flow.google.com/asb/GEN=s512", naturalWidth: 512, domIndex: 1 },
+          ]
+        : 0,
+  };
+  const capture = { responded: true, mediaIds: [genId], stop: () => {} };
+  const result = await waitForResults(page, profile, {
+    beforeImages: [],
+    expectedCount: 1,
+    timeoutMs: 1000,
+    pollIntervalMs: 5,
+    generationCapture: capture,
+  });
+  assert.deepEqual(result.map((r) => [r.assetId, r.mediaId, r.matchMethod]), [["GEN", genId, "generate-rpc"]]);
+  assert.equal(result[0].s0Url, "https://flow.google.com/asb/GEN=s0");
+
+  await assert.rejects(
+    waitForResults(page, profile, {
+      expectedCount: 1,
+      timeoutMs: 1000,
+      pollIntervalMs: 5,
+      generationCapture: { responded: true, mediaIds: [], rawSnippet: "policy", stop: () => {} },
+    }),
+    (err) => err.code === "GENERATION_FAILED",
+  );
+});
+
+test("native resolution and persistence plan: 1k fetch, native 2k fetch, 4k upscale download", () => {
+  assert.equal(nativeResolutionFor("1k"), "1K");
+  assert.equal(nativeResolutionFor("2k"), "2K");
+  assert.equal(nativeResolutionFor("4k"), "2K");
+  assert.deepEqual(planFlowPersistence("1k", "1k"), { method: "s0-fetch", label: "1k" });
+  assert.deepEqual(planFlowPersistence("2k", "2k"), { method: "s0-fetch", label: "2k" });
+  assert.deepEqual(planFlowPersistence("2k", "1k"), { method: "upscale-download", label: "2k" });
+  assert.deepEqual(planFlowPersistence("4k", "2k"), { method: "upscale-download", label: "4k" });
+});
+
+test("resolveFlowThinking accepts low/mid/high (and Chinese labels), null when omitted", async () => {
+  assert.equal(resolveFlowThinking(undefined), null);
+  assert.equal(resolveFlowThinking("high").label, "高");
+  assert.equal(resolveFlowThinking("Medium").canonical, "mid");
+  assert.equal(resolveFlowThinking("低").canonical, "low");
+  assert.throws(() => resolveFlowThinking("max"), (err) => err.code === "INVALID_OPTION");
+  const profile = await flowProvider.loadSiteProfile(flowSiteProfilePath);
+  assert.equal(validateOptions({ thinking: "high" }, profile).thinking, "high");
+  assert.equal(validateOptions({}, profile).thinking, null);
 });

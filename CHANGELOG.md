@@ -4,8 +4,20 @@ All notable changes to this project will be documented in this file.
 
 ## Unreleased
 
+### Fixed
+
+- flow: results are now claimed from the media ids in Flow's generate RPC response (`img[data-media-id]`), not by diffing the grid. Fixes the 2026-12-08 batch where a job saved two older, lazily loaded tiles instead of its own images. If the RPC is never observed, the grid-diff fallback only accepts tiles above every baseline tile.
+- flow: 2K/4K downloads open `/edit/<mediaId>` directly and refuse to save when the editor's prompt differs from the submitted one (`PROMPT_MISMATCH`).
+- flow: when the settings popover renders without the model selector (intermittent on Flow's side), the CLI reopens it until a deadline instead of failing with "Unable to find Google Flow model selector button". Model, native resolution, aspect ratio and count are each read back after selection (`SETTINGS_NOT_APPLIED` on mismatch).
+- batch: each completed job now carries the provider `meta` (as `gen` does), e.g. Flow's model, nativeResolution and thinkingLevel.
+- cli: only `gen` reads a prompt from stdin. `batch` / `doctor` / `rate-limit` no longer hang when an agent runs them with a non-TTY stdin that never closes.
+- flow: an empty generate response fails fast with `GENERATION_FAILED` instead of waiting for the timeout.
+
 ### Changed
 
+- flow: new `--thinking low|mid|high` option (batch field `thinking`) for Flow's 思考等级.
+- flow: `--resolution 2k` on nano-banana-3 saves the native 2K original (`=s0`, `upscaled: false`) and fails with `RESOLUTION_MISMATCH` if the file isn't 2K-sized.
+- flow: Flow's model menu now offers only Nano Banana 3 and 2.1. Default model is `nano-banana-3` (native 1K/2K toggle: `--resolution 2k|4k` generates 2K natively). `nano-banana-pro` and `nano-banana-2-lite` now error out with a hint instead of silently using another model.
 - GitHub repository renamed: `gemini-web-image` → `web-image` (old URLs auto-redirect; issue / star / clone history preserved)
 
 ## 1.0.0 - 2026-05-10

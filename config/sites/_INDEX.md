@@ -10,7 +10,7 @@
 
 - `gemini.json`：Gemini 网页生图选择器（包含全尺寸下载按钮、关闭按钮等）
 - `chatgpt.json`：ChatGPT 选择器（prompt 输入、send 按钮、stop 按钮、assistant message、result image）+ `promptTemplate`
-- `flow.json`：Google Flow 选择器（项目新建/重命名、直出模式切换、设置触发器、模型/比例/张数、添加素材、编辑器 2K/4K 下载）与默认值（`defaultModel=nano-banana-pro`、`defaultCount=4`）
+- `flow.json`：Google Flow 选择器（项目新建/重命名、直出模式切换、设置触发器、模型/原生分辨率/比例/张数/思考等级分组、cookie 横幅、生成 RPC id、添加素材、编辑器 2K/4K 下载）与默认值（`defaultModel=nano-banana-3`、`defaultCount=4`）
 
 ## 漂移修复约定
 

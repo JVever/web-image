@@ -13,6 +13,7 @@ export function pickGenOptions(source = {}) {
     aspectRatio: source.aspectRatio,
     count: source.count,
     resolution: source.resolution,
+    thinking: source.thinking,
     refs: source.refs,
   };
 }

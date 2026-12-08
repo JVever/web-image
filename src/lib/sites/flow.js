@@ -138,12 +138,14 @@ export const FLOW_ASPECT_RATIOS = [
   "1:1",
 ];
 
+// Models offered by Flow's "选择模型系列" menu (verified 2026-12-09). Nano Banana 3 also exposes a
+// native 1K/2K "图片分辨率" toggle; 2.1 only generates 1K natively.
 export const FLOW_MODELS = {
-  "nano-banana-pro": {
-    canonical: "nano-banana-pro",
-    displayName: "Nano Banana Pro",
-    aliases: ["nano-banana-pro", "nano banana pro", "pro", "nb-pro"],
-    menuPattern: /Nano Banana Pro/i,
+  "nano-banana-3": {
+    canonical: "nano-banana-3",
+    displayName: "Nano Banana 3",
+    aliases: ["nano-banana-3", "nano banana 3", "3", "nb-3", "nb3"],
+    menuPattern: /Nano Banana 3(?![\d.])/i,
   },
   "nano-banana-2.1": {
     canonical: "nano-banana-2.1",
@@ -151,21 +153,37 @@ export const FLOW_MODELS = {
     aliases: ["nano-banana-2.1", "nano banana 2.1", "2.1", "nb-2.1"],
     menuPattern: /Nano Banana 2\.1/i,
   },
+};
+
+// Models Flow removed from its menu. Named explicitly so callers get an actionable error instead of
+// the CLI silently generating with a different model.
+export const FLOW_RETIRED_MODELS = {
+  "nano-banana-pro": {
+    aliases: ["nano-banana-pro", "nano banana pro", "pro", "nb-pro"],
+    displayName: "Nano Banana Pro",
+  },
   "nano-banana-2-lite": {
-    canonical: "nano-banana-2-lite",
-    displayName: "Nano Banana 2 Lite",
     aliases: ["nano-banana-2-lite", "nano banana 2 lite", "2-lite", "lite", "nb-2-lite"],
-    menuPattern: /Nano Banana 2 Lite/i,
+    displayName: "Nano Banana 2 Lite",
   },
 };
 
 export const FLOW_RESOLUTIONS = ["1k", "2k", "4k"];
 
-export function resolveFlowModel(rawModel, fallback = "nano-banana-pro") {
-  const input = (rawModel || fallback || "nano-banana-pro").trim().toLowerCase();
+export function resolveFlowModel(rawModel, fallback = "nano-banana-3") {
+  const input = (rawModel || fallback || "nano-banana-3").trim().toLowerCase();
   for (const spec of Object.values(FLOW_MODELS)) {
     if (spec.aliases.includes(input)) {
       return spec;
+    }
+  }
+  for (const retired of Object.values(FLOW_RETIRED_MODELS)) {
+    if (retired.aliases.includes(input)) {
+      throw new CliError(
+        "INVALID_OPTION",
+        `Google Flow no longer offers ${retired.displayName}. Supported: ${Object.keys(FLOW_MODELS).join(", ")} (nano-banana-3 is the current top model).`,
+        { exitCode: 1 },
+      );
     }
   }
   throw new CliError(
@@ -243,11 +261,36 @@ export function toOriginalFlowImageUrl(url) {
   return `${str.slice(0, qIndex)}=s0${str.slice(qIndex)}`;
 }
 
+export const FLOW_THINKING_LEVELS = {
+  low: { canonical: "low", label: "低", aliases: ["low", "l", "低", "fast"] },
+  mid: { canonical: "mid", label: "中", aliases: ["mid", "medium", "med", "m", "中"] },
+  high: { canonical: "high", label: "高", aliases: ["high", "h", "高", "deep"] },
+};
+
+export function resolveFlowThinking(rawThinking, fallback = null) {
+  const value = rawThinking ?? fallback;
+  if (value == null || String(value).trim() === "") {
+    return null;
+  }
+  const input = String(value).trim().toLowerCase();
+  for (const spec of Object.values(FLOW_THINKING_LEVELS)) {
+    if (spec.aliases.includes(input)) {
+      return spec;
+    }
+  }
+  throw new CliError(
+    "INVALID_OPTION",
+    `Unsupported Google Flow thinking level: "${rawThinking}". Supported: low, mid, high.`,
+    { exitCode: 1 },
+  );
+}
+
 export function validateOptions(genOptions = {}, siteProfile = {}) {
-  const modelSpec = resolveFlowModel(genOptions.model, siteProfile.defaultModel || "nano-banana-pro");
+  const modelSpec = resolveFlowModel(genOptions.model, siteProfile.defaultModel || "nano-banana-3");
   const aspectRatio = resolveFlowAspectRatio(genOptions.aspectRatio);
   const count = resolveFlowCount(genOptions.count, siteProfile.defaultCount ?? 4);
   const resolution = resolveFlowResolution(genOptions.resolution, siteProfile.defaultResolution || "1k");
+  const thinkingSpec = resolveFlowThinking(genOptions.thinking, siteProfile.defaultThinking ?? null);
 
   const refs = Array.isArray(genOptions.refs) ? genOptions.refs.filter(Boolean) : [];
   const resolvedRefs = refs.map((refPath) => {
@@ -267,6 +310,8 @@ export function validateOptions(genOptions = {}, siteProfile = {}) {
     aspectRatio,
     count,
     resolution,
+    thinking: thinkingSpec ? thinkingSpec.canonical : null,
+    thinkingSpec,
     refs: resolvedRefs,
     projectName,
     projectUrl,
@@ -471,7 +516,22 @@ async function clickMenuItemByRegex(page, role, regex, label) {
   throw new CliError("ELEMENT_NOT_FOUND", `Unable to find Google Flow menu item for ${label}`, { exitCode: 3 });
 }
 
-async function configureGenerationSettings(page, siteProfile, resolved) {
+async function dismissCookieBanner(page, siteProfile) {
+  const btn = await findOptionalVisible(page, siteProfile.cookieBannerDismissSelectors || [], 800);
+  if (btn) {
+    await btn.click().catch(() => {});
+    await page.waitForTimeout(300);
+  }
+}
+
+async function isSettingsPanelOpen(page, siteProfile) {
+  return Boolean(await findOptionalVisible(page, siteProfile.settingsPanelSelectors || [], 300));
+}
+
+async function openSettingsPanel(page, siteProfile) {
+  if (await isSettingsPanelOpen(page, siteProfile)) {
+    return;
+  }
   const trigger = await findRequiredVisible(
     page,
     siteProfile.settingsTriggerSelectors || [],
@@ -480,7 +540,94 @@ async function configureGenerationSettings(page, siteProfile, resolved) {
     10000,
   );
   await trigger.click();
-  await page.waitForTimeout(400);
+  await page.waitForTimeout(500);
+}
+
+async function closeSettingsPanel(page, siteProfile) {
+  for (let attempt = 0; attempt < 3 && (await isSettingsPanelOpen(page, siteProfile)); attempt += 1) {
+    await page.keyboard.press("Escape").catch(() => {});
+    await page.waitForTimeout(300);
+  }
+}
+
+async function readSettingsTriggerText(page, siteProfile) {
+  const trigger = await findOptionalVisible(page, siteProfile.settingsTriggerSelectors || [], 2000);
+  if (!trigger) return "";
+  return normalizeWhitespace(await trigger.innerText().catch(() => ""));
+}
+
+// Flow sometimes renders the settings popover without the "选择模型系列" button (observed on some
+// loads, root cause on Flow's side unknown). Closing and reopening the popover brings it back, so
+// retry until a deadline instead of failing on the first open.
+async function findModelButtonWithRetry(page, siteProfile, timeoutMs) {
+  const deadline = Date.now() + timeoutMs;
+  let attempt = 0;
+  while (true) {
+    await openSettingsPanel(page, siteProfile);
+    const btn = await findOptionalVisible(page, siteProfile.modelButtonSelectors || [], 2500);
+    if (btn) {
+      return btn;
+    }
+    attempt += 1;
+    if (Date.now() >= deadline) {
+      return null;
+    }
+    process.stderr.write(`[flow] model selector missing from settings panel, reopening (attempt ${attempt})\n`);
+    await closeSettingsPanel(page, siteProfile);
+    await page.waitForTimeout(1500);
+  }
+}
+
+async function findToggleGroup(page, groupSelectors) {
+  return findOptionalVisible(page, groupSelectors || [], 1500);
+}
+
+// Select the radio whose text matches `regex` inside a Flow <flow-toggles> group. Returns the
+// selected text, or null when the group is not present (e.g. model without that option).
+async function selectToggleInGroup(page, groupSelectors, regex, label) {
+  const group = await findToggleGroup(page, groupSelectors);
+  if (!group) {
+    return null;
+  }
+  const radios = group.locator('[role="radio"]');
+  const count = await radios.count();
+  for (let i = 0; i < count; i += 1) {
+    const radio = radios.nth(i);
+    const text = normalizeWhitespace(await radio.innerText().catch(() => ""));
+    if (!regex.test(text)) continue;
+    if ((await radio.getAttribute("aria-checked").catch(() => null)) !== "true") {
+      await radio.click();
+      await page.waitForTimeout(300);
+    }
+    if ((await radio.getAttribute("aria-checked").catch(() => null)) !== "true") {
+      throw new CliError("SETTINGS_NOT_APPLIED", `Google Flow did not apply ${label} (${text}).`, { exitCode: 3 });
+    }
+    return text;
+  }
+  throw new CliError("ELEMENT_NOT_FOUND", `Unable to find Google Flow option for ${label}`, { exitCode: 3 });
+}
+
+async function readCheckedToggle(page, groupSelectors) {
+  const group = await findToggleGroup(page, groupSelectors);
+  if (!group) return null;
+  const checked = group.locator('[role="radio"][aria-checked="true"]').first();
+  if (!(await checked.count())) return null;
+  return normalizeWhitespace(await checked.innerText().catch(() => "")) || null;
+}
+
+export function normalizeWhitespace(value) {
+  return String(value || "").replace(/\s+/g, " ").trim();
+}
+
+// Native generation resolution for models with Flow's "图片分辨率" toggle: 2K/4K requests use the
+// native 2K output (4K is then Flow's download-time upscale of that); 1K stays 1K.
+export function nativeResolutionFor(requestedResolution) {
+  return requestedResolution === "1k" ? "1K" : "2K";
+}
+
+async function configureGenerationSettings(page, siteProfile, resolved) {
+  await dismissCookieBanner(page, siteProfile);
+  await openSettingsPanel(page, siteProfile);
 
   // 1. Ensure Image mode radio is selected
   const imageRadio = await findOptionalVisible(page, siteProfile.imageModeRadioSelectors || [], 3000);
@@ -492,20 +639,51 @@ async function configureGenerationSettings(page, siteProfile, resolved) {
     }
   }
 
-  // 2. Select model (e.g. Nano Banana Pro)
-  const modelBtn = await findRequiredVisible(
-    page,
-    siteProfile.modelButtonSelectors || [],
-    "Google Flow model selector button",
-    "ELEMENT_NOT_FOUND",
-    5000,
-  );
-  await modelBtn.click();
-  await page.waitForTimeout(300);
-  await clickMenuItemByRegex(page, "menuitem", resolved.modelSpec.menuPattern, `model ${resolved.modelSpec.displayName}`);
-  await page.waitForTimeout(350);
+  // 2. Select model, then confirm the model button shows it
+  const { modelSpec } = resolved;
+  const modelBtn = await findModelButtonWithRetry(page, siteProfile, siteProfile.modelButtonRetryMs ?? 20000);
+  if (modelBtn) {
+    const currentModel = normalizeWhitespace(await modelBtn.innerText().catch(() => ""));
+    if (!modelSpec.menuPattern.test(currentModel)) {
+      await modelBtn.click();
+      await page.waitForTimeout(400);
+      await clickMenuItemByRegex(page, "menuitem", modelSpec.menuPattern, `model ${modelSpec.displayName}`);
+      await page.waitForTimeout(500);
+      await openSettingsPanel(page, siteProfile);
+      const confirmBtn = await findOptionalVisible(page, siteProfile.modelButtonSelectors || [], 3000);
+      const confirmed = normalizeWhitespace(confirmBtn ? await confirmBtn.innerText().catch(() => "") : "");
+      if (!modelSpec.menuPattern.test(confirmed)) {
+        throw new CliError(
+          "SETTINGS_NOT_APPLIED",
+          `Google Flow model is "${confirmed || "unknown"}" after selecting ${modelSpec.displayName}.`,
+          { exitCode: 3 },
+        );
+      }
+    }
+  } else {
+    // Panel never offered the model menu; proceed only if the trigger already shows the requested model.
+    await closeSettingsPanel(page, siteProfile);
+    const triggerText = await readSettingsTriggerText(page, siteProfile);
+    if (!modelSpec.menuPattern.test(triggerText)) {
+      throw new CliError(
+        "ELEMENT_NOT_FOUND",
+        `Unable to find Google Flow model selector button (current model: "${triggerText || "unknown"}", wanted ${modelSpec.displayName}).`,
+        { exitCode: 3 },
+      );
+    }
+    await openSettingsPanel(page, siteProfile);
+  }
 
-  // 3. Select aspect ratio if specified
+  // 3. Native generation resolution (only present for models that support it, e.g. Nano Banana 3)
+  const wantedNative = nativeResolutionFor(resolved.resolution);
+  const nativeResolution = await selectToggleInGroup(
+    page,
+    siteProfile.resolutionToggleGroupSelectors,
+    new RegExp(`^${wantedNative}$`, "i"),
+    `native resolution ${wantedNative}`,
+  );
+
+  // 4. Select aspect ratio if specified, then confirm via the button's aria-label
   if (resolved.aspectRatio) {
     const ratioBtn = await findRequiredVisible(
       page,
@@ -514,49 +692,81 @@ async function configureGenerationSettings(page, siteProfile, resolved) {
       "ELEMENT_NOT_FOUND",
       5000,
     );
-    const currentLabel =
-      ((await ratioBtn.getAttribute("aria-label").catch(() => "")) || "") +
-      " " +
-      ((await ratioBtn.innerText().catch(() => "")) || "");
-    const ratioExact = new RegExp(`(^|[^\\d])${resolved.aspectRatio.replace(":", ":")}([^\\d]|$)`);
-    if (!ratioExact.test(currentLabel)) {
+    const ratioExact = new RegExp(`(^|[^\\d])${resolved.aspectRatio}([^\\d]|$)`);
+    const readRatioLabel = async (btn) =>
+      `${(await btn.getAttribute("aria-label").catch(() => "")) || ""} ${(await btn.innerText().catch(() => "")) || ""}`;
+    if (!ratioExact.test(await readRatioLabel(ratioBtn))) {
       await ratioBtn.click();
       await page.waitForTimeout(300);
-      const itemRegex = new RegExp(`^\\s*${resolved.aspectRatio.replace(":", ":")}(\\s|$)`);
+      const itemRegex = new RegExp(`^\\s*${resolved.aspectRatio}(\\s|$)`);
       await clickMenuItemByRegex(page, "menuitemradio", itemRegex, `aspect ratio ${resolved.aspectRatio}`);
-      await page.waitForTimeout(300);
+      await page.waitForTimeout(400);
+      await openSettingsPanel(page, siteProfile);
+      const confirmBtn = await findOptionalVisible(page, siteProfile.aspectRatioButtonSelectors || [], 3000);
+      const confirmed = confirmBtn ? await readRatioLabel(confirmBtn) : "";
+      if (!ratioExact.test(confirmed)) {
+        throw new CliError(
+          "SETTINGS_NOT_APPLIED",
+          `Google Flow aspect ratio is "${normalizeWhitespace(confirmed) || "unknown"}" after selecting ${resolved.aspectRatio}.`,
+          { exitCode: 3 },
+        );
+      }
     }
   }
 
-  // 4. Select output count (x1..x4, default x4)
-  const countRegex = new RegExp(`^\\s*x${resolved.count}\\s*$`, "i");
-  const radios = page.locator('[role="radio"]');
-  const radioCount = await radios.count();
-  let countClicked = false;
-  for (let i = 0; i < radioCount; i += 1) {
-    const radio = radios.nth(i);
-    if (!(await isLocatorVisible(radio))) continue;
-    const text = (await radio.innerText().catch(() => "")).trim();
-    const aria = (await radio.getAttribute("aria-label").catch(() => "")) || "";
-    if (countRegex.test(text) || countRegex.test(aria)) {
-      const checked = await radio.getAttribute("aria-checked").catch(() => null);
-      if (checked !== "true") {
-        await radio.click();
-        await page.waitForTimeout(250);
-      }
-      countClicked = true;
-      break;
-    }
-  }
-  if (!countClicked) {
+  // 5. Select output count (x1..x4)
+  const countRegex = new RegExp(`^x${resolved.count}$`, "i");
+  const countText = await selectToggleInGroup(
+    page,
+    siteProfile.countToggleGroupSelectors,
+    countRegex,
+    `output count x${resolved.count}`,
+  );
+  if (!countText) {
     throw new CliError("ELEMENT_NOT_FOUND", `Unable to select Google Flow output count x${resolved.count}`, {
       exitCode: 3,
     });
   }
 
+  // 6. Thinking level (思考等级): set when requested, otherwise report Flow's current setting
+  if (resolved.thinkingSpec) {
+    const applied = await selectToggleInGroup(
+      page,
+      siteProfile.thinkingToggleGroupSelectors,
+      new RegExp(`^${resolved.thinkingSpec.label}$`),
+      `thinking level ${resolved.thinkingSpec.canonical}`,
+    );
+    if (!applied) {
+      throw new CliError(
+        "ELEMENT_NOT_FOUND",
+        `Google Flow ${modelSpec.displayName} does not offer a thinking level toggle; drop --thinking.`,
+        { exitCode: 3 },
+      );
+    }
+  }
+  const thinkingLabel = await readCheckedToggle(page, siteProfile.thinkingToggleGroupSelectors);
+  const thinkingLevel =
+    Object.values(FLOW_THINKING_LEVELS).find((spec) => spec.label === thinkingLabel)?.canonical || thinkingLabel;
+
   // Close settings popover so it never blocks prompt input or submit button
-  await page.keyboard.press("Escape").catch(() => {});
-  await page.waitForTimeout(300);
+  await closeSettingsPanel(page, siteProfile);
+
+  // Final cross-check against the collapsed trigger chip, e.g. "🍌 Nano Banana 3 crop_3_2 x2"
+  const triggerText = await readSettingsTriggerText(page, siteProfile);
+  if (triggerText && (!modelSpec.menuPattern.test(triggerText) || !new RegExp(`\\bx${resolved.count}\\b`).test(triggerText))) {
+    throw new CliError(
+      "SETTINGS_NOT_APPLIED",
+      `Google Flow settings chip shows "${triggerText}", expected ${modelSpec.displayName} x${resolved.count}.`,
+      { exitCode: 3 },
+    );
+  }
+
+  return {
+    modelLabel: modelSpec.displayName,
+    nativeResolution: nativeResolution ? nativeResolution.toLowerCase() : "1k",
+    thinkingLevel,
+    settingsChip: triggerText,
+  };
 }
 
 export async function snapshotFlowImages(page, siteProfile = {}) {
@@ -581,8 +791,11 @@ export async function snapshotFlowImages(page, siteProfile = {}) {
       const rect = img.getBoundingClientRect();
       if ((img.naturalWidth || 0) < minimumImageSize && rect.width < minimumImageSize) continue;
       seen.add(assetId);
+      const mediaHost = img.closest("[data-media-id]");
       items.push({
         assetId,
+        mediaId: (mediaHost && mediaHost.getAttribute("data-media-id")) || null,
+        domIndex: items.length,
         src,
         alt: img.getAttribute("alt") || "",
         width: Math.round(rect.width),
@@ -1200,7 +1413,7 @@ async function prepareForGeneration(page, siteProfile, genOptions = {}) {
   const resolved = validateOptions(genOptions, siteProfile);
   const projectInfo = await ensureTargetProject(page, siteProfile, resolved);
   await ensureDirectGenerationMode(page, siteProfile);
-  await configureGenerationSettings(page, siteProfile, resolved);
+  const settings = await configureGenerationSettings(page, siteProfile, resolved);
   const uploadedRefAssetIds = await uploadReferenceImages(page, siteProfile, resolved.refs);
 
   // Store resolved run state on page-scoped WeakMap + return metadata that generate.js can carry
@@ -1209,12 +1422,88 @@ async function prepareForGeneration(page, siteProfile, genOptions = {}) {
     projectUrl: projectInfo.projectUrl,
     projectCreated: projectInfo.created,
     model: resolved.model,
+    modelLabel: settings.modelLabel,
+    nativeResolution: settings.nativeResolution,
+    thinkingLevel: settings.thinkingLevel,
     aspectRatio: resolved.aspectRatio,
     count: resolved.count,
     resolution: resolved.resolution,
     refs: resolved.refs,
     uploadedRefAssetIds,
   };
+}
+
+const UUID_PATTERN = "[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}";
+
+// Generated media come back from Flow's generate RPC as signed
+// `https://flow-content.google/image/<mediaId>?...` URLs; <mediaId> equals the grid tile's
+// `img[data-media-id]` and the `/edit/<mediaId>` editor route.
+export function extractGeneratedMediaIds(body) {
+  const regex = new RegExp(`flow-content\\.google(?:\\\\*/)+image(?:\\\\*/)+(${UUID_PATTERN})`, "gi");
+  const ids = [];
+  for (const match of String(body || "").matchAll(regex)) {
+    const id = match[1].toLowerCase();
+    if (!ids.includes(id)) ids.push(id);
+  }
+  return ids;
+}
+
+export function promptFingerprint(prompt, length = 60) {
+  return normalizeWhitespace(prompt).slice(0, length);
+}
+
+function decodeBatchexecuteText(body) {
+  // Responses are JSON-in-JSON; unescape enough to compare plain prompt text.
+  return String(body || "")
+    .replace(/\\\\u([0-9a-f]{4})/gi, (_, hex) => String.fromCharCode(parseInt(hex, 16)))
+    .replace(/\\u([0-9a-f]{4})/gi, (_, hex) => String.fromCharCode(parseInt(hex, 16)))
+    .replace(/\\+"/g, '"')
+    .replace(/\\+n/g, " ");
+}
+
+export function isFlowGenerateResponse(url, body, prompt, rpcIds = ["ogiZ0b"]) {
+  const u = String(url || "");
+  if (!u.includes("batchexecute")) return false;
+  const rpcMatch = /[?&]rpcids=([^&]+)/.exec(u);
+  const rpcs = rpcMatch ? decodeURIComponent(rpcMatch[1]).split(",") : [];
+  if (rpcs.some((id) => rpcIds.includes(id))) return true;
+  // Fallback when Flow renames the RPC: a response carrying generated media plus our prompt text.
+  const fingerprint = promptFingerprint(prompt, 40);
+  return (
+    extractGeneratedMediaIds(body).length > 0 &&
+    fingerprint.length > 0 &&
+    normalizeWhitespace(decodeBatchexecuteText(body)).includes(fingerprint)
+  );
+}
+
+// Listens to network responses for the generate RPC of one submission. Media ids captured here are
+// the authoritative "what this prompt produced", independent of grid lazy-loading or sort order.
+export function startGenerationCapture(page, siteProfile, prompt) {
+  const state = { responded: false, mediaIds: [], error: null, rawSnippet: "", stop: () => {} };
+  if (!page || typeof page.on !== "function" || typeof page.off !== "function") {
+    return state;
+  }
+  const rpcIds = siteProfile.generateRpcIds || ["ogiZ0b"];
+  const handler = async (response) => {
+    try {
+      const url = response.url();
+      if (!url.includes("batchexecute")) return;
+      const body = await response.text().catch(() => "");
+      if (!isFlowGenerateResponse(url, body, prompt, rpcIds)) return;
+      state.responded = true;
+      for (const id of extractGeneratedMediaIds(body)) {
+        if (!state.mediaIds.includes(id)) state.mediaIds.push(id);
+      }
+      if (state.mediaIds.length === 0) {
+        state.rawSnippet = body.slice(0, 600);
+      }
+    } catch (error) {
+      state.error = error;
+    }
+  };
+  page.on("response", handler);
+  state.stop = () => page.off("response", handler);
+  return state;
 }
 
 export async function submitPrompt(page, siteProfile, prompt, genOptions = {}) {
@@ -1231,8 +1520,9 @@ export async function submitPrompt(page, siteProfile, prompt, genOptions = {}) {
     await page.waitForTimeout(250);
   }
 
-  // Snapshot grid & baseline risk-text count strictly AFTER reference upload/attachment settles
-  const beforeImages = await snapshotFlowImages(page, siteProfile);
+  // Snapshot grid & baseline risk-text count strictly AFTER reference upload/attachment settles.
+  // Wait for lazy-loaded tiles to settle so late-loading old tiles are not mistaken for new output.
+  const beforeImages = await waitForGridToSettle(page, siteProfile);
   const beforeRisk = await countRiskPatternMatches(page, siteProfile);
   const excludedAssetIds = getPageUploadedRefAssetIds(page);
 
@@ -1276,62 +1566,180 @@ export async function submitPrompt(page, siteProfile, prompt, genOptions = {}) {
     await page.waitForTimeout(200);
   }
 
-  await generateBtn.click();
+  const generationCapture = startGenerationCapture(page, siteProfile, prompt);
+  try {
+    await generateBtn.click();
+  } catch (error) {
+    generationCapture.stop();
+    throw error;
+  }
 
   return {
     beforeImages,
     beforeRisk,
     excludedAssetIds,
     expectedCount: resolved.count,
+    generationCapture,
+    prompt,
   };
+}
+
+async function waitForGridToSettle(page, siteProfile, { timeoutMs = 5000, stableMs = 1200, pollMs = 300 } = {}) {
+  const deadline = Date.now() + timeoutMs;
+  let lastKey = null;
+  let stableSince = 0;
+  let snapshot = await snapshotFlowImages(page, siteProfile);
+  while (Date.now() < deadline) {
+    const key = snapshot.map((img) => `${img.assetId}:${img.naturalWidth > 0 ? 1 : 0}`).join("|");
+    if (key === lastKey) {
+      if (Date.now() - stableSince >= stableMs) break;
+    } else {
+      lastKey = key;
+      stableSince = Date.now();
+    }
+    await page.waitForTimeout(pollMs);
+    snapshot = await snapshotFlowImages(page, siteProfile);
+  }
+  return snapshot;
+}
+
+// DOM-diff fallback guard: Flow inserts new generations at the top of the newest-first grid, so a
+// genuinely new tile sits before every baseline tile still in the DOM. Old tiles that merely finished
+// lazy-loading after the baseline snapshot appear below them and are rejected.
+export function keepTopOfGridImages(newImages = [], currentImages = [], beforeImages = []) {
+  const beforeIds = new Set(beforeImages.map((img) => img?.assetId).filter(Boolean));
+  const baselineIndexes = currentImages
+    .filter((img) => beforeIds.has(img?.assetId) && Number.isInteger(img?.domIndex))
+    .map((img) => img.domIndex);
+  if (baselineIndexes.length === 0) {
+    return newImages;
+  }
+  const firstBaseline = Math.min(...baselineIndexes);
+  return newImages.filter((img) => !Number.isInteger(img?.domIndex) || img.domIndex < firstBaseline);
+}
+
+// Map generate-RPC media ids onto loaded grid tiles. Returns null until every id has a loaded tile.
+export function matchCapturedMediaToTiles(mediaIds = [], currentImages = [], excludedAssetIds = [], minimumNaturalWidth = 100) {
+  const excluded = new Set(excludedAssetIds.filter(Boolean));
+  const byMedia = new Map();
+  for (const img of currentImages) {
+    if (img?.mediaId) byMedia.set(String(img.mediaId).toLowerCase(), img);
+  }
+  const matched = [];
+  for (const id of mediaIds) {
+    const img = byMedia.get(String(id).toLowerCase());
+    if (img && excluded.has(img.assetId)) {
+      // A reference image echoed back in the response, not generated output.
+      continue;
+    }
+    if (!img || (img.naturalWidth || 0) <= minimumNaturalWidth) {
+      return null;
+    }
+    matched.push(img);
+  }
+  return matched;
 }
 
 export async function waitForResults(
   page,
   siteProfile,
-  { beforeImages = [], beforeRisk = { count: 0, matches: [] }, excludedAssetIds = [], expectedCount = 4, timeoutMs = 180000, pollIntervalMs = 1500 } = {},
+  {
+    beforeImages = [],
+    beforeRisk = { count: 0, matches: [] },
+    excludedAssetIds = [],
+    expectedCount = 4,
+    timeoutMs = 180000,
+    pollIntervalMs = 1500,
+    generationCapture = null,
+  } = {},
 ) {
   const allExcludedAssetIds = Array.from(new Set([...excludedAssetIds, ...getPageUploadedRefAssetIds(page)]));
-  const deadline = Date.now() + (timeoutMs || siteProfile.generationTimeoutMs || 180000);
+  const startedAt = Date.now();
+  const deadline = startedAt + (timeoutMs || siteProfile.generationTimeoutMs || 180000);
+  // Only fall back to DOM diffing if the generate RPC was never observed (e.g. Flow renamed it).
+  const domFallbackAfterMs = siteProfile.generateRpcGraceMs ?? 90000;
+  const captureAvailable = Boolean(generationCapture && typeof generationCapture.stop === "function" && page?.on);
+  let respondedAt = 0;
   let lastPartialSeenAt = 0;
+  let scrolledToTop = false;
 
-  while (Date.now() < deadline) {
-    const currentRisk = await countRiskPatternMatches(page, siteProfile);
-    detectNewRiskBlock(beforeRisk, currentRisk, NAME);
+  try {
+    while (Date.now() < deadline) {
+      const currentRisk = await countRiskPatternMatches(page, siteProfile);
+      detectNewRiskBlock(beforeRisk, currentRisk, NAME);
 
-    const current = await snapshotFlowImages(page, siteProfile);
-    const newImages = filterNewFlowImages(current, beforeImages, allExcludedAssetIds, 100);
+      const current = await snapshotFlowImages(page, siteProfile);
 
-    const progressCount = await page
-      .evaluate(() => {
-        const text = document.body.innerText || "";
-        const matches = text.match(/\b\d{1,2}%/g) || [];
-        return matches.length;
-      })
-      .catch(() => 0);
-
-    if (newImages.length >= expectedCount) {
-      return newImages.slice(0, expectedCount).map((img) => ({
-        ...img,
-        s0Url: toOriginalFlowImageUrl(img.src),
-      }));
-    }
-
-    // If some images finished and all progress indicators have been gone for > 10s, return partial results
-    if (newImages.length > 0 && progressCount === 0) {
-      if (!lastPartialSeenAt) {
-        lastPartialSeenAt = Date.now();
-      } else if (Date.now() - lastPartialSeenAt >= 10000) {
-        return newImages.map((img) => ({
-          ...img,
-          s0Url: toOriginalFlowImageUrl(img.src),
-        }));
+      if (generationCapture?.responded) {
+        respondedAt ||= Date.now();
+        if (generationCapture.mediaIds.length === 0) {
+          throw new CliError(
+            "GENERATION_FAILED",
+            `Google Flow's generate request returned no images (often a content-policy refusal). Response start: ${generationCapture.rawSnippet || "(empty)"}`,
+            { exitCode: 4 },
+          );
+        }
+        const matched = matchCapturedMediaToTiles(generationCapture.mediaIds, current, allExcludedAssetIds, 100);
+        if (matched) {
+          if (matched.length < expectedCount) {
+            process.stderr.write(
+              `[flow] generate request returned ${matched.length}/${expectedCount} image(s); keeping what Flow produced\n`,
+            );
+          }
+          return matched.map((img) => ({
+            ...img,
+            s0Url: toOriginalFlowImageUrl(img.src),
+            matchMethod: "generate-rpc",
+          }));
+        }
+        // New tiles are inserted at the top; if they have not rendered, bring the grid back to the top once.
+        if (!scrolledToTop && Date.now() - respondedAt > 10000) {
+          scrolledToTop = true;
+          await page
+            .evaluate(() => {
+              window.scrollTo(0, 0);
+              for (const el of document.querySelectorAll("*")) {
+                if (el.scrollTop > 0) el.scrollTop = 0;
+              }
+            })
+            .catch(() => {});
+        }
+      } else if (!captureAvailable || Date.now() - startedAt >= domFallbackAfterMs) {
+        const newImages = keepTopOfGridImages(
+          filterNewFlowImages(current, beforeImages, allExcludedAssetIds, 100),
+          current,
+          beforeImages,
+        );
+        if (newImages.length >= expectedCount) {
+          if (captureAvailable) {
+            process.stderr.write("[flow] generate response not observed; matched results by grid diff\n");
+          }
+          return newImages.slice(0, expectedCount).map((img) => ({
+            ...img,
+            s0Url: toOriginalFlowImageUrl(img.src),
+            matchMethod: "grid-diff",
+          }));
+        }
+        // Flow shows no textual progress; once some images exist and nothing new arrives for 20s, return them.
+        if (newImages.length > 0) {
+          if (!lastPartialSeenAt) {
+            lastPartialSeenAt = Date.now();
+          } else if (Date.now() - lastPartialSeenAt >= 20000) {
+            return newImages.map((img) => ({
+              ...img,
+              s0Url: toOriginalFlowImageUrl(img.src),
+              matchMethod: "grid-diff",
+            }));
+          }
+        } else {
+          lastPartialSeenAt = 0;
+        }
       }
-    } else {
-      lastPartialSeenAt = 0;
-    }
 
-    await page.waitForTimeout(pollIntervalMs);
+      await page.waitForTimeout(pollIntervalMs);
+    }
+  } finally {
+    generationCapture?.stop?.();
   }
 
   throw new CliError(
@@ -1341,7 +1749,7 @@ export async function waitForResults(
   );
 }
 
-async function fetchOriginal1kImage(page, imageRef, prompt, outputDir, index) {
+async function fetchOriginalImage(page, imageRef, prompt, outputDir, index, nativeResolution = "1k") {
   const s0Url = imageRef.s0Url || toOriginalFlowImageUrl(imageRef.src);
   const payload = await page
     .evaluate(async (url) => {
@@ -1366,13 +1774,13 @@ async function fetchOriginal1kImage(page, imageRef, prompt, outputDir, index) {
     .catch((error) => {
       throw new CliError(
         "DOWNLOAD_FAILED",
-        `Failed to fetch Google Flow 1K original image #${index}: ${error.message}`,
+        `Failed to fetch Google Flow ${nativeResolution.toUpperCase()} original image #${index}: ${error.message}`,
         { exitCode: 5 },
       );
     });
 
   const ext = extensionForContentType(payload.contentType);
-  const filename = buildImageFilename(prompt, index, ext, new Date(), NAME);
+  const filename = buildImageFilename(prompt, index, ext, new Date(), nativeResolution === "1k" ? NAME : `${NAME}-${nativeResolution}`);
   const filePath = await writeBase64File(outputDir, filename, payload.base64);
   const buffer = Buffer.from(payload.base64, "base64");
   const dimensions = parseImageDimensions(buffer, payload.contentType, ext);
@@ -1380,12 +1788,14 @@ async function fetchOriginal1kImage(page, imageRef, prompt, outputDir, index) {
   return {
     path: filePath,
     contentType: payload.contentType,
-    resolution: "1k",
+    resolution: nativeResolution,
     width: dimensions?.width || imageRef.naturalWidth || 0,
     height: dimensions?.height || imageRef.naturalHeight || 0,
     bytes: buffer.length,
     source: s0Url,
     assetId: imageRef.assetId,
+    mediaId: imageRef.mediaId || null,
+    matchMethod: imageRef.matchMethod || null,
     captureMethod: "flow-s0-fetch",
   };
 }
@@ -1419,8 +1829,8 @@ async function downloadUpscaledImage(page, siteProfile, ctx, imageRef, prompt, o
   const projectUrl = ctx.projectUrl || page.url().replace(/\/edit\/[^/?#]+.*$/, "");
   const upscaleTimeoutMs = siteProfile.upscaleTimeoutMs || 120000;
 
-  // 1. Ensure we are on the project grid page
-  if (/\/edit\//.test(page.url())) {
+  // 1. Ensure we are on the project grid page (only needed when we must click a grid tile)
+  if (!imageRef.mediaId && /\/edit\//.test(page.url())) {
     const backBtn = await findOptionalVisible(page, siteProfile.editorBackButtonSelectors || [], 3000);
     if (backBtn) {
       await backBtn.click();
@@ -1431,14 +1841,20 @@ async function downloadUpscaledImage(page, siteProfile, ctx, imageRef, prompt, o
     }
   }
 
-  // 2. Click the tile matching imageRef.assetId to enter editor view
-  const tile = page.locator(`img[src*="/asb/${imageRef.assetId}"]`).first();
-  await tile.waitFor({ state: "visible", timeout: 15000 }).catch(() => {
-    throw new CliError("ELEMENT_NOT_FOUND", `Unable to find Google Flow tile for asset ${imageRef.assetId}`, {
-      exitCode: 3,
+  // 2. Open the editor for this exact media: direct route when the media id is known (no dependence on
+  //    the virtualized grid), otherwise click the tile matching imageRef.assetId.
+  const editorUrl = imageRef.mediaId ? `${projectUrl.replace(/\/+$/, "")}/edit/${imageRef.mediaId}` : null;
+  if (editorUrl) {
+    await page.goto(editorUrl, { waitUntil: "domcontentloaded" });
+  } else {
+    const tile = page.locator(`img[src*="/asb/${imageRef.assetId}"]`).first();
+    await tile.waitFor({ state: "visible", timeout: 15000 }).catch(() => {
+      throw new CliError("ELEMENT_NOT_FOUND", `Unable to find Google Flow tile for asset ${imageRef.assetId}`, {
+        exitCode: 3,
+      });
     });
-  });
-  await tile.click();
+    await tile.click();
+  }
 
   await page.waitForURL(/\/edit\/[^/]+/, { timeout: 15000 }).catch(() => {
     throw new CliError("ELEMENT_NOT_FOUND", `Failed to open Google Flow editor for image #${index}`, {
@@ -1446,6 +1862,9 @@ async function downloadUpscaledImage(page, siteProfile, ctx, imageRef, prompt, o
     });
   });
   await page.waitForTimeout(500);
+
+  // 2b. The editor shows the prompt that produced this media; refuse to download anything else.
+  await verifyEditorPrompt(page, prompt, index);
 
   // 3. Open the download menu in the editor header
   const downloadMenuBtn = await findRequiredVisible(
@@ -1512,8 +1931,8 @@ async function downloadUpscaledImage(page, siteProfile, ctx, imageRef, prompt, o
   const filename = buildImageFilename(prompt, index, ext, new Date(), `${NAME}-${resolution}`);
   const filePath = await writeBufferFile(outputDir, filename, buffer);
 
-  // Return to project page cleanly for the next image
-  const backBtn = await findOptionalVisible(page, siteProfile.editorBackButtonSelectors || [], 3000);
+  // Return to project page cleanly for the next image / next batch item
+  const backBtn = imageRef.mediaId ? null : await findOptionalVisible(page, siteProfile.editorBackButtonSelectors || [], 3000);
   if (backBtn) {
     await backBtn.click().catch(() => {});
     await page.waitForURL((u) => !/\/edit\//.test(u.toString()), { timeout: 10000 }).catch(async () => {
@@ -1533,18 +1952,57 @@ async function downloadUpscaledImage(page, siteProfile, ctx, imageRef, prompt, o
     bytes: buffer.length,
     source: imageRef.s0Url || imageRef.src,
     assetId: imageRef.assetId,
+    mediaId: imageRef.mediaId || null,
+    matchMethod: imageRef.matchMethod || null,
+    promptVerified: true,
+    upscaled: true,
     captureMethod: `flow-${resolution}-upscale-download`,
   };
 }
 
+async function verifyEditorPrompt(page, prompt, index, timeoutMs = 10000) {
+  const fingerprint = promptFingerprint(prompt, 60);
+  if (!fingerprint) return;
+  const deadline = Date.now() + timeoutMs;
+  let lastText = "";
+  while (Date.now() < deadline) {
+    lastText = normalizeWhitespace(await page.evaluate(() => document.body.innerText || "").catch(() => ""));
+    if (lastText.includes(fingerprint)) {
+      return;
+    }
+    await page.waitForTimeout(400);
+  }
+  throw new CliError(
+    "PROMPT_MISMATCH",
+    `Google Flow editor for image #${index} does not show the submitted prompt; refusing to download a different image.`,
+    { exitCode: 5, details: { expectedPromptStart: fingerprint, url: page.url() } },
+  );
+}
+
+export function planFlowPersistence(resolution, nativeResolution = "1k") {
+  if (resolution === "1k") return { method: "s0-fetch", label: "1k" };
+  if (resolution === "2k" && nativeResolution === "2k") return { method: "s0-fetch", label: "2k" };
+  return { method: "upscale-download", label: resolution };
+}
+
 async function persistImages(page, siteProfile, ctx, prompt, imageRefs, outputDir) {
   const resolution = resolveFlowResolution(ctx.resolution, siteProfile.defaultResolution || "1k");
+  const plan = planFlowPersistence(resolution, ctx.nativeResolution || "1k");
   const persisted = [];
 
   for (let i = 0; i < imageRefs.length; i += 1) {
     const index = i + 1;
-    if (resolution === "1k") {
-      persisted.push(await fetchOriginal1kImage(page, imageRefs[i], prompt, outputDir, index));
+    if (plan.method === "s0-fetch") {
+      const saved = await fetchOriginalImage(page, imageRefs[i], prompt, outputDir, index, plan.label);
+      const longEdge = Math.max(saved.width || 0, saved.height || 0);
+      if (plan.label === "2k" && longEdge < (siteProfile.minNative2kLongEdge || 1800)) {
+        throw new CliError(
+          "RESOLUTION_MISMATCH",
+          `Google Flow returned ${saved.width}x${saved.height} for a native 2K request (image #${index}); file kept at ${saved.path}.`,
+          { exitCode: 5 },
+        );
+      }
+      persisted.push({ ...saved, upscaled: false });
     } else {
       persisted.push(await downloadUpscaledImage(page, siteProfile, ctx, imageRefs[i], prompt, outputDir, index, resolution));
     }

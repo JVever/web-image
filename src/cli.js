@@ -53,10 +53,11 @@ function printHelp() {
     "  --out, -o <dir>                    Output directory. Default: ./outputs",
     "  --project <name>                   [flow] Project name to reuse or create (default: CLI-AutoGen)",
     "  --project-url <url>                [flow] Direct URL of an existing Google Flow project",
-    "  --model, -m <name>                 [flow] Model name (default: nano-banana-pro; also nano-banana-2.1, nano-banana-2-lite)",
+    "  --model, -m <name>                 [flow] Model name (default: nano-banana-3; also nano-banana-2.1)",
     "  --aspect-ratio, -a <ratio>         [flow] Aspect ratio (e.g. 3:4, 1:1, 16:9, 9:16, 2:3, 3:2, 4:3, 4:5)",
     "  --count, -n <1-4>                  [flow] Number of outputs per generation (default: 4)",
-    "  --resolution, -r <1k|2k|4k>        [flow] Output resolution (default: 1k; 2k/4k triggers Flow upscale download)",
+    "  --resolution, -r <1k|2k|4k>        [flow] Output resolution (default: 1k; 2k = native 2K original on nano-banana-3, no upscale; 4k = Flow download upscale)",
+    "  --thinking <low|mid|high>          [flow] Thinking level (思考等级); omitted = keep Flow's current setting",
     "  --ref <path>                       [flow] Local reference image path (repeatable)",
     "  --input, -i <path>                 [batch] JSON file listing batch generation jobs",
     "  --start-index <n>                  [batch] Resume batch from 0-based job index",
@@ -154,6 +155,10 @@ function parseArgs(argv) {
       case "--resolution":
       case "-r":
         options.resolution = next;
+        index += 1;
+        break;
+      case "--thinking":
+        options.thinking = next;
         index += 1;
         break;
       case "--ref":
@@ -354,7 +359,9 @@ export async function main(argv = []) {
   }
 
   try {
-    if (!options.prompt) {
+    // Only `gen` takes a prompt from stdin. Reading it for other commands (batch, doctor, …) hangs forever
+    // when an agent runs them with a non-TTY stdin that is never closed.
+    if (!options.prompt && options.command === "gen") {
       const promptFromStdin = await readStdinIfAvailable();
       if (promptFromStdin) {
         options.prompt = promptFromStdin;

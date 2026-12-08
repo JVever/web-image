@@ -2,13 +2,18 @@
   "name": "google-flow",
   "url": "https://flow.google.com/",
   "defaultProjectName": "CLI-AutoGen",
-  "defaultModel": "nano-banana-pro",
+  "defaultModel": "nano-banana-3",
   "defaultCount": 4,
   "defaultResolution": "1k",
   "upscaleTimeoutMs": 120000,
   "generationTimeoutMs": 180000,
   "refUploadTimeoutMs": 45000,
   "minimumImageSize": 100,
+  "modelButtonRetryMs": 20000,
+  "generateRpcIds": [
+    "ogiZ0b"
+  ],
+  "generateRpcGraceMs": 90000,
   "rateLimit": {
     "minGapMs": 75000,
     "jitterMs": 20000,
@@ -52,6 +57,11 @@
     "button[aria-label=\"更多项目选项\"]",
     "button[aria-label*=\"More project options\" i]"
   ],
+  "cookieBannerDismissSelectors": [
+    "button:has-text(\"OK, got it\")",
+    "button:has-text(\"知道了\")",
+    "button:has-text(\"Got it\")"
+  ],
   "newProjectButtonSelectors": [
     "button:has-text(\"新建项目\")",
     "button:has-text(\"New project\")",
@@ -90,6 +100,9 @@
     "button[aria-label*=\"Generation settings\" i]",
     "button[aria-label*=\"模型设置\"]"
   ],
+  "settingsPanelSelectors": [
+    "flow-prompt-box-settings"
+  ],
   "imageModeRadioSelectors": [
     "[role=\"radio\"]:has-text(\"图片\")",
     "[role=\"radio\"][aria-label=\"图片\"]",
@@ -101,6 +114,19 @@
     "button[aria-label*=\"Select model\" i]",
     "button[aria-label*=\"Model\" i][aria-haspopup=\"menu\"]",
     "button[aria-haspopup=\"menu\"]:has-text(\"Nano Banana\")"
+  ],
+  "resolutionToggleGroupSelectors": [
+    "flow-prompt-box-settings flow-toggles[aria-label=\"图片分辨率\"]",
+    "flow-prompt-box-settings flow-toggles[aria-label*=\"resolution\" i]"
+  ],
+  "thinkingToggleGroupSelectors": [
+    "flow-prompt-box-settings flow-toggles[aria-label=\"思考等级\"]",
+    "flow-prompt-box-settings flow-toggles[aria-label*=\"thinking\" i]"
+  ],
+  "countToggleGroupSelectors": [
+    "flow-prompt-box-settings flow-toggles[aria-label=\"输出数量\"]",
+    "flow-prompt-box-settings flow-toggles[aria-label*=\"output\" i]",
+    "flow-prompt-box-settings flow-toggles[aria-label*=\"number of\" i]"
   ],
   "aspectRatioButtonSelectors": [
     "button[aria-label^=\"宽高比\"]",

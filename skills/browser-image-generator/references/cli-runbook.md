@@ -53,7 +53,7 @@ node "$HOME/Code/18-My_Skills/05-gemini-web-image/bin/web-image.js" doctor --pro
 ```bash
 node "$HOME/Code/18-My_Skills/05-gemini-web-image/bin/web-image.js" gen --prompt "..." --out /absolute/output/dir --json
 node "$HOME/Code/18-My_Skills/05-gemini-web-image/bin/web-image.js" gen --provider gemini --prompt "..." --out /abs/dir --json
-node "$HOME/Code/18-My_Skills/05-gemini-web-image/bin/web-image.js" gen --provider flow --project "Onboarding Hero Assets" --model nano-banana-pro --aspect-ratio 3:4 --count 4 --resolution 4k --prompt "..." --out /abs/dir --json
+node "$HOME/Code/18-My_Skills/05-gemini-web-image/bin/web-image.js" gen --provider flow --project "Onboarding Hero Assets" --model nano-banana-3 --aspect-ratio 3:4 --count 4 --resolution 4k --prompt "..." --out /abs/dir --json
 node "$HOME/Code/18-My_Skills/05-gemini-web-image/bin/web-image.js" batch --provider flow --input /abs/jobs.json --json
 ```
 
@@ -89,10 +89,11 @@ Additional flags supported by `--provider flow`:
 
 - `--project "<name>"` — reuse a Flow project by exact name or create & rename it (default: `CLI-AutoGen`)
 - `--project-url "<url>"` — open a specific Flow project URL directly
-- `--model, -m <name>` — `nano-banana-pro` (default), `nano-banana-2.1`, `nano-banana-2-lite`
+- `--model, -m <name>` — `nano-banana-3` (default), `nano-banana-2.1` (Pro / 2 Lite were retired by Flow and now error out)
 - `--aspect-ratio, -a <ratio>` — `3:4`, `9:16`, `16:9`, `1:1`, `2:3`, `3:2`, `4:3`, `4:5`, `5:4`, `21:9`, `4:1`, `8:1`, `1:4`, `1:8`
 - `--count, -n <1-4>` — outputs per generation (default: `4`)
-- `--resolution, -r <1k|2k|4k>` — `1k` (default, parallel `=s0` fetch) or `2k` / `4k` (per-image Flow upscale download)
+- `--resolution, -r <1k|2k|4k>` — `1k` (default, `=s0` fetch), `2k` (native 2K on nano-banana-3, `=s0` fetch of the original, no upscale), `4k` (per-image Flow upscale download, prompt re-checked in the editor first)
+- `--thinking <low|mid|high>` — Flow 思考等级 (batch field `thinking`); omitted keeps Flow's current setting
 - `--ref <path>` — attach a local reference image (repeatable)
 - `--cdp-url <url>` — optional fallback to attach to an existing Chrome CDP endpoint instead of the dedicated profile
 

@@ -67,6 +67,13 @@ When a provider changes its UI:
 
 ChatGPT selectors change more often than Gemini's. Keep multiple selector candidates in the JSON.
 
+When inspecting a provider page by hand, launch the dedicated profile **through Playwright** (`chromium.launchPersistentContext(profileDir, …)`, the same way `src/lib/browser.js` does), never with a plain `Google Chrome --user-data-dir=…`. On macOS, Playwright stores cookies encrypted with a mock keychain; plain Chrome can't decrypt them, drops them, and the profile has to log in again.
+
+### Google Flow specifics
+
+- Results are identified by the media ids in the generate RPC response (`batchexecute?rpcids=ogiZ0b`, configurable as `generateRpcIds`), which equal `img[data-media-id]` on grid tiles and the `/edit/<mediaId>` route. If Flow renames the RPC, `isFlowGenerateResponse` still matches a response containing `flow-content.google/image/<uuid>` plus the prompt text. Update `generateRpcIds` once you have the new id from DevTools.
+- Settings live in `flow-prompt-box-settings`; option groups are `flow-toggles[aria-label=…]` (`图片分辨率` / `思考等级` / `输出数量`). Model menu items are `role=menuitem`, aspect ratios `role=menuitemradio`.
+
 ## Release Checklist
 
 Before pushing user-facing changes:

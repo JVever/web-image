@@ -8,7 +8,7 @@ A GitHub-distributed multi-provider browser image generation skill. Generate ima
 
 - **Skill name:** `jvever-browser-image-generator`
 - **CLI:** `web-image` (repo-local; optional global alias)
-- **Providers:** `chatgpt` (default), `gemini`, `flow` (Google Flow: Nano Banana Pro / 2.1 / 2 Lite, 14 aspect ratios, 1–4 outputs defaulting to 4, reference images, project-based organization, 1K/2K/4K downloads)
+- **Providers:** `chatgpt` (default), `gemini`, `flow` (Google Flow: Nano Banana 3 / 2.1, 14 aspect ratios, 1–4 outputs defaulting to 4, reference images, project-based organization, 1K/2K/4K downloads)
 - **Official platform:** macOS (other platforms best-effort)
 - **Distribution:** GitHub repository checkout
 
@@ -49,7 +49,7 @@ node ./bin/web-image.js doctor --all-providers --json
 |---|---|---|
 | `chatgpt` (default) | https://chatgpt.com/ | Image generation availability may depend on your account tier (Plus, Team, etc.). The site profile picks one of 10 semantically equivalent prompt wrappers at random (e.g. `Please generate a single image: …`, `Create one image based on the following description: …`) to reliably trigger image output without repeating identical phrasing across calls. |
 | `gemini` | https://gemini.google.com/image-gen | Full-size download path is preferred (up to 2816 × 1536). |
-| `flow` | https://flow.google.com/ | Google Flow direct generation mode: defaults to `nano-banana-pro` and 4 outputs (`--count 1..4`), supports `--project` (reuse by name or auto-create/rename), `--aspect-ratio` (all 14 ratios), `--ref` (repeatable), and `--resolution 1k\|2k\|4k` (2K/4K triggers Flow upscale download). |
+| `flow` | https://flow.google.com/ | Google Flow direct generation mode: defaults to `nano-banana-3` and 4 outputs (`--count 1..4`), supports `--project` (reuse by name or auto-create/rename), `--aspect-ratio` (all 14 ratios), `--ref` (repeatable), and `--resolution 1k\|2k\|4k` (Nano Banana 3 generates 2K natively and `2k` saves that original; 4K is Flow's download-time upscale), and `--thinking low\|mid\|high`. Results are matched to the prompt via Flow's generate response, and 2K/4K downloads re-check the prompt in Flow's editor before saving. |
 
 Each provider keeps its own login profile under `~/.web-image/profiles/<provider>/`. Logging into ChatGPT does not log into Gemini, and vice versa.
 
